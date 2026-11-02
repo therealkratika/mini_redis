@@ -7,17 +7,19 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
 class AppendOnlyLog;
 class KeyValueStore;
 
-class Replication : public std::enable_shared_from_this<Replication> {
+class Replication {
 public:
     Replication(std::shared_ptr<KeyValueStore> storage,
                 std::shared_ptr<AppendOnlyLog> persistence,
                 std::shared_ptr<std::mutex> mutation_mutex);
+    ~Replication();
 
     bool register_replica(const std::shared_ptr<ClientConnection>& client);
     void remove_replica(const std::shared_ptr<ClientConnection>& client);
@@ -40,6 +42,8 @@ private:
     std::mutex replica_setup_mutex;
     std::unordered_set<ClientConnection*> replica_clients;
     std::vector<std::shared_ptr<ClientConnection>> replicas;
+    std::shared_ptr<ClientConnection> upstream_connection;
+    std::thread replication_thread;
     std::atomic<bool> replica_mode{false};
 };
 

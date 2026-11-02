@@ -14,6 +14,7 @@ public:
 
     int socket_fd() const;
     bool send(const std::string& data);
+    void shutdown();
     void close();
 
 private:

@@ -49,6 +49,13 @@ bool ClientConnection::send(const std::string& data) {
     return true;
 }
 
+void ClientConnection::shutdown() {
+    std::lock_guard<std::mutex> lock(send_mutex);
+    if (!closed) {
+        ::shutdown(fd, SHUT_RDWR);
+    }
+}
+
 void ClientConnection::close() {
     std::lock_guard<std::mutex> lock(send_mutex);
     if (!closed) {

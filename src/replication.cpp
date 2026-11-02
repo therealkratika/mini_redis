@@ -64,15 +64,34 @@ Replication::Replication(std::shared_ptr<KeyValueStore> storage,
     : storage(std::move(storage)), persistence(std::move(persistence)),
       mutation_mutex(std::move(mutation_mutex)) {}
 
+Replication::~Replication() {
+    std::lock_guard<std::mutex> lock(replica_setup_mutex);
+    replica_mode.store(false);
+    if (upstream_connection) {
+        upstream_connection->shutdown();
+    }
+    if (replication_thread.joinable()) {
+        replication_thread.join();
+    }
+    if (upstream_connection) {
+        upstream_connection->close();
+    }
+}
+
 bool Replication::register_replica(
     const std::shared_ptr<ClientConnection>& client) {
+    if (!client) {
+        return false;
+    }
     std::lock_guard<std::mutex> lock(mutex);
+    if (replica_clients.find(client.get()) != replica_clients.end()) {
+        return false;
+    }
     if (!client->send("+OK\r\n")) {
         return false;
     }
-    if (replica_clients.insert(client.get()).second) {
-        replicas.push_back(client);
-    }
+    replica_clients.insert(client.get());
+    replicas.push_back(client);
     return true;
 }
 
@@ -116,6 +135,13 @@ bool Replication::become_replica(const std::string& host,
     if (replica_mode.load()) {
         error = "already connected to a primary";
         return false;
+    }
+    if (replication_thread.joinable()) {
+        replication_thread.join();
+    }
+    if (upstream_connection) {
+        upstream_connection->close();
+        upstream_connection.reset();
     }
 
     addrinfo hints{};
@@ -177,14 +203,14 @@ bool Replication::become_replica(const std::string& host,
         return false;
     }
 
+    upstream_connection = upstream;
     replica_mode.store(true);
     try {
-        auto self = shared_from_this();
-        std::thread([self, upstream] {
-            self->receive_replication(upstream);
-        }).detach();
+        replication_thread =
+            std::thread([this, upstream] { receive_replication(upstream); });
     } catch (const std::system_error& exception) {
         replica_mode.store(false);
+        upstream_connection.reset();
         error = std::string("cannot start replication thread: ") +
                 exception.what();
         upstream->close();

@@ -223,6 +223,42 @@ void test_replication_apply() {
           "replication log replays successfully");
     check(!recovered.exists("replicated"),
           "replicated log preserves final deleted state");
+
+    auto failed_log =
+        std::make_shared<AppendOnlyLog>(path + "/missing/aof");
+    Replication failed_replication(storage, failed_log, mutex);
+    check(!failed_replication.apply_replicated(
+              {"SET", "not-applied", "value"}),
+          "replication reports persistence failure");
+    check(!storage->exists("not-applied"),
+          "failed replicated SET leaves storage unchanged");
+    unlink(path.c_str());
+}
+
+void test_replica_registration() {
+    const std::string path =
+        "/tmp/miniredis-repl-registration-" + std::to_string(getpid());
+    auto storage = std::make_shared<KeyValueStore>();
+    auto log = std::make_shared<AppendOnlyLog>(path);
+    auto mutex = std::make_shared<std::mutex>();
+    Replication replication(storage, log, mutex);
+    int sockets[2];
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0,
+          "create replica registration socket pair");
+    auto client = std::make_shared<ClientConnection>(sockets[0]);
+    check(replication.register_replica(client),
+          "register replica connection");
+    check(!replication.register_replica(client),
+          "reject duplicate replica registration");
+    check(replication.is_replica_connection(client),
+          "registered replica connection remains tracked");
+    check(read_bytes(sockets[1], 5) == "+OK\r\n",
+          "replica registration sends one acknowledgement");
+    replication.remove_replica(client);
+    check(!replication.is_replica_connection(client),
+          "removing replica clears registration state");
+    client->close();
+    close(sockets[1]);
     unlink(path.c_str());
 }
 
@@ -234,5 +270,6 @@ int main() {
     test_commands_and_persistence();
     test_pub_sub();
     test_replication_apply();
+    test_replica_registration();
     std::cout << "Passed " << checks << " unit checks" << std::endl;
 }

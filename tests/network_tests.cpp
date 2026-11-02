@@ -179,10 +179,7 @@ struct ChildServer {
 
     ChildServer& operator=(ChildServer&& other) noexcept {
         if (this != &other) {
-            if (pid > 0) {
-                kill(pid, SIGTERM);
-                waitpid(pid, nullptr, 0);
-            }
+            stop();
             pid = other.pid;
             other.pid = -1;
         }
@@ -190,9 +187,14 @@ struct ChildServer {
     }
 
     ~ChildServer() {
+        stop();
+    }
+
+    void stop() {
         if (pid > 0) {
             kill(pid, SIGTERM);
             waitpid(pid, nullptr, 0);
+            pid = -1;
         }
     }
 };
@@ -415,6 +417,32 @@ void test_replication(int primary_port, int replica_port) {
     close(replica_admin);
 }
 
+void test_primary_disconnect(ChildServer& primary, int replica_port) {
+    primary.stop();
+    const int replica = connect_client(replica_port);
+    check(replica != -1, "connect to replica after primary disconnect");
+
+    bool writable = false;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        const std::string response =
+            command(replica, {"SET", "after-disconnect", "local"});
+        if (response == "+OK\r\n") {
+            writable = true;
+            break;
+        }
+        if (response !=
+            "-READONLY replica accepts writes only from its primary\r\n") {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    check(writable, "replica leaves read-only state after primary disconnect");
+    check(command(replica, {"GET", "after-disconnect"}) ==
+              "$5\r\nlocal\r\n",
+          "replica remains available after primary disconnect");
+    close(replica);
+}
+
 }  // namespace
 
 int main() {
@@ -441,6 +469,7 @@ int main() {
         test_pub_sub(primary_port);
         test_replication(primary_port, replica_port);
         test_persistence_error(primary_port, primary_directory);
+        test_primary_disconnect(primary, replica_port);
     }
 
     std::filesystem::remove_all(root);
