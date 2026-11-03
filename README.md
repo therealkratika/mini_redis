@@ -30,18 +30,24 @@ not aim to provide Redis compatibility, security, or operational guarantees.
   message frames. Subscriptions are in memory and end when their client
   disconnects.
 - **Primary–replica streaming:** a replica can follow a primary with
-  `REPLICAOF host port`. The primary forwards subsequent `SET`, `DEL`, and
-  `EXPIRE` mutations. A replica persists replicated mutations and rejects
-  local writes while connected.
+  `REPLICAOF host port`. The primary first transfers its current key-value
+  dataset, including absolute expiration deadlines, then forwards subsequent
+  `SET`, `DEL`, and `EXPIRE` mutations. Snapshot records use RESP command
+  frames, and the primary orders the snapshot before live writes so mutations
+  during synchronization are not lost. The replica replaces its persisted
+  dataset with the snapshot and persists subsequent replicated mutations. It
+  rejects local writes while connected.
 - **CLI and benchmark:** `miniredis-cli` is an interactive local client;
   `miniredis-benchmark` measures SET/GET throughput and average request
   latency.
 
-The replication mechanism is deliberately simple: it does not send an initial
-snapshot, resume missed writes, authenticate peers, or reconnect automatically
-after a primary disconnect. Pub/Sub is also connection-local and is not
-persisted. The implementation omits many Redis commands, data types, protocol
-features, and production safeguards.
+The replication mechanism is deliberately simple: it does not resume writes
+missed after a disconnection, authenticate peers, or reconnect automatically
+after a primary disconnect. A snapshot is transferred as a sequence of RESP
+commands and committed on the replica only after the complete snapshot marker
+arrives; a failed transfer leaves the prior replica dataset and AOF intact.
+Pub/Sub is connection-local and is not persisted. The implementation omits
+many Redis commands, data types, protocol features, and production safeguards.
 
 ## Build
 
@@ -169,7 +175,8 @@ Options: `--host HOST`, `--port PORT`, `--requests COUNT`, and
 Unit tests cover storage, command behavior, TTL, persistence recovery, Pub/Sub,
 and replicated mutation application. A separate TCP integration suite starts
 temporary server processes to test networking, Pub/Sub, error handling, and
-primary–replica streaming:
+primary–replica snapshots and streaming, including large and empty snapshots,
+expirations, synchronization-time writes, and snapshot persistence failures:
 
 ```sh
 make test

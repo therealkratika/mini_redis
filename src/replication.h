@@ -13,6 +13,7 @@
 
 class AppendOnlyLog;
 class KeyValueStore;
+struct KeyValueSnapshotEntry;
 
 class Replication {
 public:
@@ -33,7 +34,10 @@ public:
 
 private:
     void receive_replication(
-        const std::shared_ptr<ClientConnection>& upstream);
+        const std::shared_ptr<ClientConnection>& upstream,
+        std::string pending);
+    bool apply_snapshot(
+        const std::vector<KeyValueSnapshotEntry>& entries);
 
     std::shared_ptr<KeyValueStore> storage;
     std::shared_ptr<AppendOnlyLog> persistence;

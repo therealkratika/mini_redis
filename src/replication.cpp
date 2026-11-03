@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 #include <utility>
 
 namespace {
@@ -56,6 +57,89 @@ bool read_line(int socket_fd, std::string& line) {
     return false;
 }
 
+bool valid_system_timestamp_ms(std::int64_t timestamp_ms) {
+    const auto maximum =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::time_point::max().time_since_epoch())
+            .count();
+    const auto minimum =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::time_point::min().time_since_epoch())
+            .count();
+    return timestamp_ms >= minimum && timestamp_ms <= maximum;
+}
+
+bool read_snapshot(int socket_fd,
+                   std::vector<KeyValueSnapshotEntry>& entries,
+                   std::string& pending, std::string& error) {
+    char buffer[1024];
+    bool started = false;
+    std::unordered_map<std::string, std::size_t> entry_indexes;
+
+    while (true) {
+        while (!pending.empty()) {
+            std::vector<std::string> arguments;
+            std::size_t consumed = 0;
+            const RespParseResult result =
+                parse_resp_command(pending, arguments, consumed);
+            if (result == RespParseResult::Incomplete) {
+                break;
+            }
+            if (result == RespParseResult::Invalid || consumed == 0) {
+                error = "primary sent an invalid snapshot frame";
+                return false;
+            }
+
+            if (!started) {
+                if (arguments != std::vector<std::string>{"SYNCBEGIN"}) {
+                    error = "primary did not begin a snapshot";
+                    return false;
+                }
+                started = true;
+            } else if (arguments ==
+                       std::vector<std::string>{"SYNCEND"}) {
+                pending.erase(0, consumed);
+                return true;
+            } else if (arguments.size() == 3 && arguments[0] == "SET") {
+                if (entry_indexes.find(arguments[1]) != entry_indexes.end()) {
+                    error = "primary sent a duplicate snapshot key";
+                    return false;
+                }
+                entry_indexes.emplace(arguments[1], entries.size());
+                entries.push_back(
+                    {arguments[1], arguments[2], std::nullopt});
+            } else if (arguments.size() == 3 &&
+                       arguments[0] == "EXPIREAT") {
+                std::int64_t timestamp_ms = 0;
+                const auto key = entry_indexes.find(arguments[1]);
+                if (key == entry_indexes.end() ||
+                    !parse_integer(arguments[2], timestamp_ms) ||
+                    !valid_system_timestamp_ms(timestamp_ms)) {
+                    error = "primary sent an invalid snapshot expiration";
+                    return false;
+                }
+                entries[key->second].expires_at_ms = timestamp_ms;
+            } else {
+                error = "primary sent an unexpected snapshot command";
+                return false;
+            }
+            pending.erase(0, consumed);
+        }
+
+        const ssize_t received = recv(socket_fd, buffer, sizeof(buffer), 0);
+        if (received == -1 && errno == EINTR) {
+            continue;
+        }
+        if (received <= 0) {
+            error = received == 0
+                ? "primary disconnected during snapshot transfer"
+                : "failed to read primary snapshot";
+            return false;
+        }
+        pending.append(buffer, static_cast<std::size_t>(received));
+    }
+}
+
 }  // namespace
 
 Replication::Replication(std::shared_ptr<KeyValueStore> storage,
@@ -83,15 +167,40 @@ bool Replication::register_replica(
     if (!client) {
         return false;
     }
-    std::lock_guard<std::mutex> lock(mutex);
-    if (replica_clients.find(client.get()) != replica_clients.end()) {
+    std::lock_guard<std::mutex> mutation_lock(*mutation_mutex);
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (replica_clients.find(client.get()) != replica_clients.end()) {
+            return false;
+        }
+    }
+
+    const std::vector<KeyValueSnapshotEntry> entries = storage->snapshot();
+    if (!client->send("+OK\r\n") ||
+        !client->send(encode_command({"SYNCBEGIN"}))) {
         return false;
     }
-    if (!client->send("+OK\r\n")) {
+    for (const KeyValueSnapshotEntry& entry : entries) {
+        if (!client->send(
+                encode_command({"SET", entry.key, entry.value}))) {
+            return false;
+        }
+        if (entry.expires_at_ms &&
+            !client->send(encode_command(
+                {"EXPIREAT", entry.key,
+                 std::to_string(*entry.expires_at_ms)}))) {
+            return false;
+        }
+    }
+    if (!client->send(encode_command({"SYNCEND"}))) {
         return false;
     }
-    replica_clients.insert(client.get());
-    replicas.push_back(client);
+
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        replica_clients.insert(client.get());
+        replicas.push_back(client);
+    }
     return true;
 }
 
@@ -189,25 +298,48 @@ bool Replication::become_replica(const std::string& host,
     std::string greeting;
     auto upstream = std::make_shared<ClientConnection>(socket_fd);
     if (!read_line(socket_fd, greeting) ||
-        greeting != "Hello from MiniRedis!\r\n" ||
-        !upstream->send(encode_command({"REPLICA"}))) {
+        greeting != "Hello from MiniRedis!\r\n") {
         error = "invalid primary greeting or handshake failed";
+        upstream->close();
+        return false;
+    }
+
+    replica_mode.store(true);
+    if (!upstream->send(encode_command({"REPLICA"}))) {
+        replica_mode.store(false);
+        error = "replication handshake failed";
         upstream->close();
         return false;
     }
 
     std::string acknowledgement;
     if (!read_line(socket_fd, acknowledgement) || acknowledgement != "+OK\r\n") {
+        replica_mode.store(false);
         error = "primary rejected replication handshake";
         upstream->close();
         return false;
     }
 
+    std::vector<KeyValueSnapshotEntry> snapshot;
+    std::string pending;
+    if (!read_snapshot(socket_fd, snapshot, pending, error)) {
+        replica_mode.store(false);
+        upstream->close();
+        return false;
+    }
+    if (!apply_snapshot(snapshot)) {
+        replica_mode.store(false);
+        error = "cannot persist primary snapshot";
+        upstream->close();
+        return false;
+    }
+
     upstream_connection = upstream;
-    replica_mode.store(true);
     try {
         replication_thread =
-            std::thread([this, upstream] { receive_replication(upstream); });
+            std::thread([this, upstream, pending = std::move(pending)]() mutable {
+                receive_replication(upstream, std::move(pending));
+            });
     } catch (const std::system_error& exception) {
         replica_mode.store(false);
         upstream_connection.reset();
@@ -261,26 +393,20 @@ bool Replication::apply_replicated(
     return false;
 }
 
-void Replication::receive_replication(
-    const std::shared_ptr<ClientConnection>& upstream) {
-    char buffer[1024];
-    std::string pending;
-    while (true) {
-        const ssize_t received =
-            recv(upstream->socket_fd(), buffer, sizeof(buffer), 0);
-        if (received == -1 && errno == EINTR) {
-            continue;
-        }
-        if (received <= 0) {
-            if (received == -1) {
-                perror("replication recv");
-            } else {
-                std::cerr << "Primary disconnected" << std::endl;
-            }
-            break;
-        }
+bool Replication::apply_snapshot(
+    const std::vector<KeyValueSnapshotEntry>& entries) {
+    std::lock_guard<std::mutex> lock(*mutation_mutex);
+    if (!persistence->replace_snapshot(entries)) {
+        return false;
+    }
+    storage->replace(entries);
+    return true;
+}
 
-        pending.append(buffer, static_cast<std::size_t>(received));
+void Replication::receive_replication(
+    const std::shared_ptr<ClientConnection>& upstream, std::string pending) {
+    char buffer[1024];
+    while (true) {
         bool invalid = false;
         while (!pending.empty()) {
             std::vector<std::string> arguments;
@@ -302,6 +428,21 @@ void Replication::receive_replication(
         if (invalid) {
             break;
         }
+
+        const ssize_t received =
+            recv(upstream->socket_fd(), buffer, sizeof(buffer), 0);
+        if (received == -1 && errno == EINTR) {
+            continue;
+        }
+        if (received <= 0) {
+            if (received == -1) {
+                perror("replication recv");
+            } else {
+                std::cerr << "Primary disconnected" << std::endl;
+            }
+            break;
+        }
+        pending.append(buffer, static_cast<std::size_t>(received));
     }
 
     replica_mode.store(false);

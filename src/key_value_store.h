@@ -7,6 +7,13 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
+
+struct KeyValueSnapshotEntry {
+    std::string key;
+    std::string value;
+    std::optional<std::int64_t> expires_at_ms;
+};
 
 class KeyValueStore {
 public:
@@ -18,6 +25,8 @@ public:
     std::int64_t ttl_seconds(const std::string& key);
     bool expire_at(const std::string& key,
                    std::chrono::system_clock::time_point expires_at);
+    std::vector<KeyValueSnapshotEntry> snapshot();
+    void replace(const std::vector<KeyValueSnapshotEntry>& entries);
     void clear();
 
 private:

@@ -6,6 +6,8 @@
 #include "replication.h"
 #include "resp_parser.h"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
@@ -33,14 +35,24 @@ std::string read_bytes(int fd, std::size_t count) {
     std::string result;
     while (result.size() < count) {
         char buffer[256];
+        const std::size_t remaining = count - result.size();
         const ssize_t received =
-            recv(fd, buffer, count - result.size(), 0);
+            recv(fd, buffer, std::min(sizeof(buffer), remaining), 0);
         if (received <= 0) {
             return {};
         }
         result.append(buffer, static_cast<std::size_t>(received));
     }
     return result;
+}
+
+std::string encode_command(const std::vector<std::string>& arguments) {
+    std::string encoded = "*" + std::to_string(arguments.size()) + "\r\n";
+    for (const std::string& argument : arguments) {
+        encoded += "$" + std::to_string(argument.size()) + "\r\n";
+        encoded += argument + "\r\n";
+    }
+    return encoded;
 }
 
 void test_storage() {
@@ -252,13 +264,118 @@ void test_replica_registration() {
           "reject duplicate replica registration");
     check(replication.is_replica_connection(client),
           "registered replica connection remains tracked");
-    check(read_bytes(sockets[1], 5) == "+OK\r\n",
-          "replica registration sends one acknowledgement");
+    const std::string expected =
+        "+OK\r\n*1\r\n$9\r\nSYNCBEGIN\r\n*1\r\n$7\r\nSYNCEND\r\n";
+    check(read_bytes(sockets[1], expected.size()) == expected,
+          "empty replica registration sends a complete snapshot");
     replication.remove_replica(client);
     check(!replication.is_replica_connection(client),
           "removing replica clears registration state");
     client->close();
     close(sockets[1]);
+    unlink(path.c_str());
+}
+
+void test_aof_snapshot_replace() {
+    const std::string path =
+        "/tmp/miniredis-snapshot-aof-" + std::to_string(getpid());
+    unlink(path.c_str());
+    AppendOnlyLog log(path);
+    check(log.append({"SET", "old", "value"}),
+          "append old state before snapshot replacement");
+    const std::vector<KeyValueSnapshotEntry> entries{
+        {"snapshot-key", "snapshot-value", 4102444800000LL}};
+    check(log.replace_snapshot(entries),
+          "replace AOF with snapshot state");
+
+    KeyValueStore recovered;
+    AppendOnlyLog recovery_log(path);
+    check(recovery_log.replay(recovered),
+          "replay snapshot-replaced AOF");
+    check(!recovered.exists("old"),
+          "snapshot replacement removes stale persisted keys");
+    check(recovered.get("snapshot-key") == "snapshot-value",
+          "snapshot replacement persists current values");
+    check(recovered.ttl_seconds("snapshot-key") > 0,
+          "snapshot replacement persists expiration timestamps");
+    unlink(path.c_str());
+}
+
+void test_mutation_waits_for_snapshot() {
+    const std::string path =
+        "/tmp/miniredis-sync-order-" + std::to_string(getpid());
+    unlink(path.c_str());
+    auto storage = std::make_shared<KeyValueStore>();
+    auto log = std::make_shared<AppendOnlyLog>(path);
+    auto mutex = std::make_shared<std::mutex>();
+    Replication replication(storage, log, mutex);
+    const std::string large_value(1024 * 1024, 's');
+    storage->set("large-key", large_value);
+
+    int replica_sockets[2];
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, replica_sockets) == 0,
+          "create synchronization socket pair");
+    int send_buffer_size = 1024;
+    check(setsockopt(replica_sockets[0], SOL_SOCKET, SO_SNDBUF,
+                     &send_buffer_size, sizeof(send_buffer_size)) == 0,
+          "limit synchronization socket send buffer");
+    auto replica_client =
+        std::make_shared<ClientConnection>(replica_sockets[0]);
+    bool registered = false;
+    std::thread registration([&] {
+        registered = replication.register_replica(replica_client);
+    });
+
+    check(read_bytes(replica_sockets[1], 5) == "+OK\r\n",
+          "snapshot handshake acknowledges replica");
+    const std::string sync_begin =
+        encode_command({"SYNCBEGIN"});
+    check(read_bytes(replica_sockets[1], sync_begin.size()) == sync_begin,
+          "snapshot handshake marks its beginning");
+
+    int writer_sockets[2];
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, writer_sockets) == 0,
+          "create concurrent writer socket pair");
+    auto writer_client =
+        std::make_shared<ClientConnection>(writer_sockets[0]);
+    PubSub pub_sub;
+    CommandHandler handler(*storage, *log, *mutex, pub_sub, replication,
+                           writer_client);
+    std::atomic<bool> writer_started{false};
+    std::atomic<bool> writer_finished{false};
+    std::string write_response;
+    std::thread writer([&] {
+        writer_started.store(true);
+        write_response = handler.handle({"SET", "during-sync", "value"});
+        writer_finished.store(true);
+    });
+    while (!writer_started.load()) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    check(!writer_finished.load(),
+          "primary mutation waits while snapshot transfer is in progress");
+
+    const std::string snapshot_tail =
+        encode_command({"SET", "large-key", large_value}) +
+        encode_command({"SYNCEND"});
+    check(read_bytes(replica_sockets[1], snapshot_tail.size()) == snapshot_tail,
+          "snapshot data remains correctly framed until its end marker");
+    registration.join();
+    writer.join();
+    check(registered, "register replica after sending snapshot");
+    check(write_response == "+OK\r\n",
+          "concurrent primary mutation completes after snapshot");
+    const std::string live_command =
+        encode_command({"SET", "during-sync", "value"});
+    check(read_bytes(replica_sockets[1], live_command.size()) == live_command,
+          "concurrent mutation follows snapshot end marker");
+
+    replication.remove_replica(replica_client);
+    replica_client->close();
+    writer_client->close();
+    close(replica_sockets[1]);
+    close(writer_sockets[1]);
     unlink(path.c_str());
 }
 
@@ -271,5 +388,7 @@ int main() {
     test_pub_sub();
     test_replication_apply();
     test_replica_registration();
+    test_aof_snapshot_replace();
+    test_mutation_waits_for_snapshot();
     std::cout << "Passed " << checks << " unit checks" << std::endl;
 }

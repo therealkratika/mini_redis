@@ -12,6 +12,7 @@
 #include <iterator>
 #include <system_error>
 #include <utility>
+#include <unistd.h>
 
 namespace {
 
@@ -104,6 +105,60 @@ bool AppendOnlyLog::append(const std::vector<std::string>& arguments) {
             std::cerr << "Unable to roll back partial append: "
                       << rollback_error.message() << std::endl;
         }
+        return false;
+    }
+    return true;
+}
+
+bool AppendOnlyLog::replace_snapshot(
+    const std::vector<KeyValueSnapshotEntry>& entries) {
+    std::lock_guard<std::mutex> lock(mutex);
+    const std::string temporary_path =
+        path + ".tmp." + std::to_string(getpid());
+    std::ofstream output(temporary_path,
+                         std::ios::binary | std::ios::trunc);
+    if (!output) {
+        std::cerr << "Unable to open temporary append-only log for writing: "
+                  << temporary_path << std::endl;
+        return false;
+    }
+
+    for (const KeyValueSnapshotEntry& entry : entries) {
+        output << encode_command({"SET", entry.key, entry.value});
+        if (entry.expires_at_ms) {
+            output << encode_command(
+                {"EXPIREAT", entry.key,
+                 std::to_string(*entry.expires_at_ms)});
+        }
+        if (!output) {
+            break;
+        }
+    }
+    output.flush();
+    if (!output) {
+        output.close();
+        std::error_code remove_error;
+        std::filesystem::remove(temporary_path, remove_error);
+        std::cerr << "Failed to write temporary append-only log: "
+                  << temporary_path << std::endl;
+        return false;
+    }
+    output.close();
+    if (!output) {
+        std::error_code remove_error;
+        std::filesystem::remove(temporary_path, remove_error);
+        std::cerr << "Failed to close temporary append-only log: "
+                  << temporary_path << std::endl;
+        return false;
+    }
+
+    std::error_code rename_error;
+    std::filesystem::rename(temporary_path, path, rename_error);
+    if (rename_error) {
+        std::error_code remove_error;
+        std::filesystem::remove(temporary_path, remove_error);
+        std::cerr << "Unable to replace append-only log " << path
+                  << ": " << rename_error.message() << std::endl;
         return false;
     }
     return true;

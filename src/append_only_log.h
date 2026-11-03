@@ -6,12 +6,15 @@
 #include <vector>
 
 class KeyValueStore;
+struct KeyValueSnapshotEntry;
 
 class AppendOnlyLog {
 public:
     explicit AppendOnlyLog(std::string path = "appendonly.aof");
 
     bool append(const std::vector<std::string>& arguments);
+    bool replace_snapshot(
+        const std::vector<KeyValueSnapshotEntry>& entries);
     bool replay(KeyValueStore& storage);
 
 private:

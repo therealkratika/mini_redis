@@ -1,5 +1,6 @@
 #include "server.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -57,7 +58,9 @@ bool send_all(int fd, const std::string& data) {
 bool read_exact(int fd, std::string& data, std::size_t target) {
     while (data.size() < target) {
         char buffer[1024];
-        const ssize_t received = recv(fd, buffer, target - data.size(), 0);
+        const std::size_t remaining = target - data.size();
+        const ssize_t received =
+            recv(fd, buffer, std::min(sizeof(buffer), remaining), 0);
         if (received == -1 && errno == EINTR) {
             continue;
         }
@@ -366,16 +369,61 @@ void test_pub_sub(int port) {
     close(subscriber_two);
 }
 
-void test_replication(int primary_port, int replica_port) {
-    const int replica_admin = connect_client(replica_port);
-    check(replica_admin != -1, "connect replica");
-    check(command(replica_admin,
-                  {"REPLICAOF", "127.0.0.1",
-                   std::to_string(primary_port)}) == "+OK\r\n",
-          "configure replica with REPLICAOF");
-
+void test_replication(int primary_port, int replica_port,
+                      const std::filesystem::path& replica_directory) {
     const int primary = connect_client(primary_port);
     check(primary != -1, "connect primary");
+    check(command(primary, {"SET", "existing-key", "from-primary"}) ==
+              "+OK\r\n",
+          "seed primary data before replica connects");
+    check(command(primary, {"SET", "existing-expiring", "ttl-value"}) ==
+              "+OK\r\n",
+          "seed expiring primary data before replica connects");
+    check(command(primary, {"EXPIRE", "existing-expiring", "600"}) ==
+              ":1\r\n",
+          "set expiry on primary data before replica connects");
+
+    const std::string large_value(8 * 1024 * 1024, 'x');
+    check(command(primary, {"SET", "large-key", large_value}) == "+OK\r\n",
+          "seed large primary value before replica connects");
+
+    const int replica_admin = connect_client(replica_port);
+    check(replica_admin != -1, "connect replica");
+    check(command(replica_admin, {"SET", "stale-replica-key", "stale"}) ==
+              "+OK\r\n",
+          "seed stale replica data before synchronization");
+
+    const auto replica_log = replica_directory / "appendonly.aof";
+    const auto saved_replica_log = replica_directory / "appendonly.saved";
+    std::filesystem::rename(replica_log, saved_replica_log);
+    std::filesystem::create_directory(replica_log);
+    check(command(replica_admin,
+                  {"REPLICAOF", "127.0.0.1",
+                   std::to_string(primary_port)}) ==
+              "-ERR cannot persist primary snapshot\r\n",
+          "replica reports snapshot persistence failure");
+    check(command(replica_admin, {"GET", "stale-replica-key"}) ==
+              "$5\r\nstale\r\n",
+          "failed snapshot leaves existing replica data unchanged");
+    check(command(replica_admin, {"SET", "failed-sync-write", "value"}) ==
+              "-ERR persistence failure\r\n",
+          "failed snapshot leaves replica out of read-only mode");
+    std::filesystem::remove(replica_log);
+    std::filesystem::rename(saved_replica_log, replica_log);
+
+    std::string sync_response;
+    std::thread synchronizer([&] {
+        sync_response = command(
+            replica_admin,
+            {"REPLICAOF", "127.0.0.1", std::to_string(primary_port)});
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    check(command(primary, {"SET", "during-sync", "preserved"}) == "+OK\r\n",
+          "primary accepts write while replica synchronizes");
+    synchronizer.join();
+    check(sync_response == "+OK\r\n",
+          "configure replica with REPLICAOF and complete snapshot");
+
     check(command(primary, {"SET", "replica-key", "replicated"}) == "+OK\r\n",
           "primary SET");
     check(command(primary, {"SET", "delete-key", "remove"}) == "+OK\r\n",
@@ -401,6 +449,27 @@ void test_replication(int primary_port, int replica_port) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     check(replicated, "replica receives primary SET");
+    check(command(replica_reader, {"GET", "existing-key"}) ==
+              "$12\r\nfrom-primary\r\n",
+          "replica receives keys that predate its connection");
+    check(command(replica_reader, {"GET", "during-sync"}) ==
+              "$9\r\npreserved\r\n",
+          "replica receives write concurrent with synchronization");
+    check(command(replica_reader, {"GET", "stale-replica-key"}) ==
+              "$-1\r\n",
+          "snapshot removes stale replica-only keys");
+    check(command(replica_reader, {"GET", "large-key"}) ==
+              "$" + std::to_string(large_value.size()) + "\r\n" +
+                  large_value + "\r\n",
+          "replica receives large snapshot value without framing corruption");
+    check(command(replica_reader, {"GET", "existing-expiring"}) ==
+              "$9\r\nttl-value\r\n",
+          "replica receives expiring snapshot key");
+    const std::string snapshot_ttl =
+        command(replica_reader, {"TTL", "existing-expiring"});
+    const int remaining_ttl = std::stoi(snapshot_ttl.substr(1));
+    check(remaining_ttl > 590 && remaining_ttl <= 600,
+          "replica receives snapshot expiration timestamp");
     check(command(replica_reader, {"GET", "delete-key"}) == "$-1\r\n",
           "replica receives primary DEL");
     check(command(replica_reader, {"GET", "expiring-key"}) ==
@@ -443,6 +512,28 @@ void test_primary_disconnect(ChildServer& primary, int replica_port) {
     close(replica);
 }
 
+void test_empty_snapshot(int empty_primary_port, int replica_port) {
+    const int replica_admin = connect_client(replica_port);
+    check(replica_admin != -1,
+          "connect replica before empty snapshot synchronization");
+    check(command(replica_admin,
+                  {"REPLICAOF", "127.0.0.1",
+                   std::to_string(empty_primary_port)}) == "+OK\r\n",
+          "configure replica from empty primary");
+    close(replica_admin);
+
+    const int reader = connect_client(replica_port);
+    check(reader != -1, "connect replica after empty snapshot");
+    check(command(reader, {"GET", "existing-key"}) == "$-1\r\n",
+          "empty snapshot clears keys from previous primary");
+    check(command(reader, {"GET", "after-disconnect"}) == "$-1\r\n",
+          "empty snapshot clears local writes");
+    check(command(reader, {"SET", "empty-sync-write", "no"}) ==
+              "-READONLY replica accepts writes only from its primary\r\n",
+          "replica follows empty primary after synchronization");
+    close(reader);
+}
+
 }  // namespace
 
 int main() {
@@ -451,25 +542,37 @@ int main() {
     while (replica_port == primary_port) {
         replica_port = free_port();
     }
-    check(primary_port > 0 && replica_port > 0, "allocate test ports");
+    int empty_primary_port = free_port();
+    while (empty_primary_port == primary_port ||
+           empty_primary_port == replica_port) {
+        empty_primary_port = free_port();
+    }
+    check(primary_port > 0 && replica_port > 0 && empty_primary_port > 0,
+          "allocate test ports");
 
     const auto root = std::filesystem::path("/tmp") /
         ("miniredis-network-" + std::to_string(getpid()));
     const auto primary_directory = root / "primary";
     const auto replica_directory = root / "replica";
+    const auto empty_primary_directory = root / "empty-primary";
     std::filesystem::create_directories(primary_directory);
     std::filesystem::create_directories(replica_directory);
+    std::filesystem::create_directories(empty_primary_directory);
 
     {
         ChildServer primary = start_server(primary_port, primary_directory);
         check(primary.pid > 0, "start primary server process");
         ChildServer replica = start_server(replica_port, replica_directory);
         check(replica.pid > 0, "start replica server process");
+        ChildServer empty_primary =
+            start_server(empty_primary_port, empty_primary_directory);
+        check(empty_primary.pid > 0, "start empty primary server process");
         test_tcp_commands(primary_port);
         test_pub_sub(primary_port);
-        test_replication(primary_port, replica_port);
+        test_replication(primary_port, replica_port, replica_directory);
         test_persistence_error(primary_port, primary_directory);
         test_primary_disconnect(primary, replica_port);
+        test_empty_snapshot(empty_primary_port, replica_port);
     }
 
     std::filesystem::remove_all(root);
