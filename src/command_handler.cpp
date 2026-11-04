@@ -90,6 +90,15 @@ std::string CommandHandler::handle(
         return "+OK\r\n";
     }
 
+    if (command == "REWRITEAOF") {
+        if (arguments.size() != 1) {
+            return wrong_argument_count(arguments[0]);
+        }
+        return persistence.rewrite(storage, mutation_mutex)
+            ? "+OK\r\n"
+            : "-ERR AOF rewrite failed\r\n";
+    }
+
     if (command == "PING") {
         if (arguments.size() == 1) {
             return "+PONG\r\n";

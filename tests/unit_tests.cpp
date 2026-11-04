@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -379,6 +380,192 @@ void test_mutation_waits_for_snapshot() {
     unlink(path.c_str());
 }
 
+void test_aof_rewrite() {
+    const std::string path =
+        "/tmp/miniredis-aof-rewrite-" + std::to_string(getpid());
+    unlink(path.c_str());
+    auto storage = std::make_shared<KeyValueStore>();
+    auto log = std::make_shared<AppendOnlyLog>(path);
+    auto mutex = std::make_shared<std::mutex>();
+    auto replication =
+        std::make_shared<Replication>(storage, log, mutex);
+    PubSub pub_sub;
+    int sockets[2];
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0,
+          "create AOF rewrite command socket pair");
+    auto client = std::make_shared<ClientConnection>(sockets[0]);
+    CommandHandler handler(*storage, *log, *mutex, pub_sub, *replication,
+                           client);
+
+    check(handler.handle({"SET", "persistent", "current"}) == "+OK\r\n",
+          "write persistent key before AOF rewrite");
+    check(handler.handle({"SET", "expiring", "current"}) == "+OK\r\n",
+          "write expiring key before AOF rewrite");
+    check(handler.handle({"EXPIRE", "expiring", "3600"}) == ":1\r\n",
+          "set expiry before AOF rewrite");
+    check(handler.handle({"SET", "deleted", "old"}) == "+OK\r\n",
+          "write key that will be deleted before AOF rewrite");
+    check(handler.handle({"DEL", "deleted"}) == ":1\r\n",
+          "delete key before AOF rewrite");
+    check(handler.handle({"SET", "expired", "old"}) == "+OK\r\n",
+          "write key that will expire before AOF rewrite");
+    check(handler.handle({"EXPIRE", "expired", "-1"}) == ":1\r\n",
+          "expire key before AOF rewrite");
+
+    const std::uintmax_t size_before = std::filesystem::file_size(path);
+    check(handler.handle({"REWRITEAOF"}) == "+OK\r\n",
+          "REWRITEAOF command succeeds");
+    const std::uintmax_t size_after = std::filesystem::file_size(path);
+    check(size_after < size_before,
+          "AOF rewrite compacts historical commands");
+
+    KeyValueStore recovered;
+    AppendOnlyLog recovery_log(path);
+    check(recovery_log.replay(recovered),
+          "replay compacted AOF successfully");
+    check(recovered.get("persistent") == "current",
+          "rewritten AOF restores persistent live key");
+    check(recovered.get("expiring") == "current",
+          "rewritten AOF restores expiring live key");
+    check(recovered.ttl_seconds("expiring") > 0,
+          "rewritten AOF preserves expiration timestamp");
+    check(!recovered.exists("deleted"),
+          "rewritten AOF excludes deleted key");
+    check(!recovered.exists("expired"),
+          "rewritten AOF excludes expired key");
+
+    client->close();
+    close(sockets[1]);
+    unlink(path.c_str());
+}
+
+void test_aof_rewrite_concurrent_write() {
+    const std::string path =
+        "/tmp/miniredis-aof-concurrent-" + std::to_string(getpid());
+    unlink(path.c_str());
+    auto storage = std::make_shared<KeyValueStore>();
+    auto log = std::make_shared<AppendOnlyLog>(path);
+    auto mutex = std::make_shared<std::mutex>();
+    auto replication =
+        std::make_shared<Replication>(storage, log, mutex);
+    PubSub pub_sub;
+    int rewrite_sockets[2];
+    int writer_sockets[2];
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, rewrite_sockets) == 0 &&
+              socketpair(AF_UNIX, SOCK_STREAM, 0, writer_sockets) == 0,
+          "create concurrent AOF rewrite socket pairs");
+    auto rewrite_client =
+        std::make_shared<ClientConnection>(rewrite_sockets[0]);
+    auto writer_client =
+        std::make_shared<ClientConnection>(writer_sockets[0]);
+    CommandHandler rewrite_handler(*storage, *log, *mutex, pub_sub,
+                                   *replication, rewrite_client);
+    CommandHandler writer_handler(*storage, *log, *mutex, pub_sub,
+                                  *replication, writer_client);
+    check(writer_handler.handle({"SET", "before-race", "value"}) ==
+              "+OK\r\n",
+          "seed data before concurrent rewrite");
+
+    std::unique_lock<std::mutex> mutation_lock(*mutex);
+    std::atomic<bool> rewrite_started{false};
+    std::atomic<bool> writer_started{false};
+    std::string rewrite_response;
+    std::string writer_response;
+    std::thread rewrite_thread([&] {
+        rewrite_started.store(true);
+        rewrite_response = rewrite_handler.handle({"REWRITEAOF"});
+    });
+    std::thread writer_thread([&] {
+        writer_started.store(true);
+        writer_response =
+            writer_handler.handle({"SET", "during-rewrite", "value"});
+    });
+    while (!rewrite_started.load() || !writer_started.load()) {
+        std::this_thread::yield();
+    }
+    mutation_lock.unlock();
+    rewrite_thread.join();
+    writer_thread.join();
+
+    check(rewrite_response == "+OK\r\n",
+          "concurrent rewrite command succeeds");
+    check(writer_response == "+OK\r\n",
+          "concurrent write succeeds");
+    KeyValueStore recovered;
+    AppendOnlyLog recovery_log(path);
+    check(recovery_log.replay(recovered),
+          "replay AOF after concurrent rewrite and write");
+    check(recovered.get("before-race") == "value",
+          "concurrent rewrite preserves prior live data");
+    check(recovered.get("during-rewrite") == "value",
+          "concurrent rewrite does not lose a write");
+
+    rewrite_client->close();
+    writer_client->close();
+    close(rewrite_sockets[1]);
+    close(writer_sockets[1]);
+    unlink(path.c_str());
+}
+
+void test_aof_rewrite_failure() {
+    const std::string existing_path =
+        "/tmp/miniredis-aof-rewrite-write-failure-" +
+        std::to_string(getpid());
+    const std::string blocked_temporary_path =
+        existing_path + ".tmp." + std::to_string(getpid());
+    std::filesystem::remove_all(existing_path);
+    std::filesystem::remove_all(blocked_temporary_path);
+    AppendOnlyLog existing_log(existing_path);
+    check(existing_log.append({"SET", "preserved", "value"}),
+          "seed AOF before temporary-file failure");
+    check(std::filesystem::create_directory(blocked_temporary_path),
+          "block creation of the temporary AOF file");
+    KeyValueStore existing_storage;
+    existing_storage.set("current", "state");
+    std::mutex existing_mutex;
+    check(!existing_log.rewrite(existing_storage, existing_mutex),
+          "rewrite reports temporary-file creation failure");
+    KeyValueStore after_failure;
+    AppendOnlyLog existing_recovery_log(existing_path);
+    check(existing_recovery_log.replay(after_failure),
+          "replay original AOF after temporary-file failure");
+    check(after_failure.get("preserved") == "value",
+          "temporary-file failure preserves original AOF contents");
+    std::filesystem::remove(blocked_temporary_path);
+    unlink(existing_path.c_str());
+
+    const std::string path =
+        "/tmp/miniredis-aof-rewrite-failure-" + std::to_string(getpid());
+    std::filesystem::remove_all(path);
+    check(std::filesystem::create_directory(path),
+          "create directory to force AOF replacement failure");
+    auto storage = std::make_shared<KeyValueStore>();
+    auto log = std::make_shared<AppendOnlyLog>(path);
+    auto mutex = std::make_shared<std::mutex>();
+    auto replication =
+        std::make_shared<Replication>(storage, log, mutex);
+    PubSub pub_sub;
+    int sockets[2];
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0,
+          "create AOF rewrite failure socket pair");
+    auto client = std::make_shared<ClientConnection>(sockets[0]);
+    CommandHandler handler(*storage, *log, *mutex, pub_sub, *replication,
+                           client);
+
+    check(handler.handle({"REWRITEAOF"}) ==
+              "-ERR AOF rewrite failed\r\n",
+          "AOF rewrite reports replacement failure");
+    check(std::filesystem::is_directory(path),
+          "failed replacement preserves original AOF path");
+    check(!std::filesystem::exists(
+              path + ".tmp." + std::to_string(getpid())),
+          "failed replacement removes temporary AOF");
+
+    client->close();
+    close(sockets[1]);
+    std::filesystem::remove(path);
+}
+
 }  // namespace
 
 int main() {
@@ -390,5 +577,8 @@ int main() {
     test_replica_registration();
     test_aof_snapshot_replace();
     test_mutation_waits_for_snapshot();
+    test_aof_rewrite();
+    test_aof_rewrite_concurrent_write();
+    test_aof_rewrite_failure();
     std::cout << "Passed " << checks << " unit checks" << std::endl;
 }

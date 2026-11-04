@@ -110,6 +110,13 @@ bool AppendOnlyLog::append(const std::vector<std::string>& arguments) {
     return true;
 }
 
+bool AppendOnlyLog::rewrite(KeyValueStore& storage,
+                            std::mutex& mutation_mutex) {
+    std::lock_guard<std::mutex> mutation_lock(mutation_mutex);
+    const std::vector<KeyValueSnapshotEntry> entries = storage.snapshot();
+    return replace_snapshot(entries);
+}
+
 bool AppendOnlyLog::replace_snapshot(
     const std::vector<KeyValueSnapshotEntry>& entries) {
     std::lock_guard<std::mutex> lock(mutex);

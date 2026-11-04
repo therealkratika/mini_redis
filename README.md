@@ -26,6 +26,8 @@ not aim to provide Redis compatibility, security, or operational guarantees.
   are recorded as RESP commands in `appendonly.aof` in the server's working
   directory. The log is replayed at startup. Expiry is recorded as an
   absolute deadline, so time while the server is stopped counts toward TTL.
+  `REWRITEAOF` compacts the log to the current live keyspace, preserving
+  expiration deadlines.
 - **Pub/Sub:** connected clients can subscribe to channels and receive RESP
   message frames. Subscriptions are in memory and end when their client
   disconnects.
@@ -87,6 +89,7 @@ Commands are case-insensitive. Keys and values are strings.
 | `SUBSCRIBE channel [channel ...]` | Subscribes the current connection and returns subscription acknowledgements. |
 | `PUBLISH channel message` | Broadcasts a message and returns the number of subscribers. |
 | `REPLICAOF host port` | Configures this server to stream from a primary. |
+| `REWRITEAOF` | Rewrites the AOF to contain only the current live dataset. |
 
 The CLI accepts one command per input line. For `PUBLISH`, the remainder of
 the line after the channel is treated as the message and may contain spaces.
@@ -132,6 +135,18 @@ directory. Keep that file to recover the in-memory key space after restart.
 When using Docker Compose, the working directory is `/data`, backed by the
 `miniredis-data` named volume.
 
+Trigger compaction from the CLI or any RESP client with `REWRITEAOF`:
+
+```text
+REWRITEAOF
+```
+
+The rewrite is synchronous and briefly serializes mutations while it snapshots
+the live keyspace. MiniRedis writes a replacement file beside the current AOF
+and renames it into place; failed writes or replacements leave the prior AOF
+intact. The rewritten file uses the same RESP `SET` and `EXPIREAT` records, so
+existing AOF replay remains compatible.
+
 ## Primary–replica example
 
 Start two servers in separate terminals:
@@ -172,9 +187,10 @@ Options: `--host HOST`, `--port PORT`, `--requests COUNT`, and
 
 ## Tests
 
-Unit tests cover storage, command behavior, TTL, persistence recovery, Pub/Sub,
-and replicated mutation application. A separate TCP integration suite starts
-temporary server processes to test networking, Pub/Sub, error handling, and
+Unit tests cover storage, command behavior, TTL, persistence recovery and
+rewrite, concurrent writes during compaction, Pub/Sub, and replicated
+mutation application. A separate TCP integration suite starts temporary
+server processes to test networking, Pub/Sub, error handling, and
 primary–replica snapshots and streaming, including large and empty snapshots,
 expirations, synchronization-time writes, and snapshot persistence failures:
 
