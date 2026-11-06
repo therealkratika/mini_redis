@@ -5,12 +5,14 @@
 #include "pub_sub.h"
 #include "replication.h"
 #include "resp_parser.h"
+#include "thread_pool.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -566,6 +568,33 @@ void test_aof_rewrite_failure() {
     std::filesystem::remove(path);
 }
 
+void test_thread_pool_queue() {
+    ThreadPool pool(1, 1);
+    std::promise<void> release_worker;
+    const std::shared_future<void> release = release_worker.get_future();
+    std::atomic<bool> worker_started{false};
+    std::atomic<int> completed{0};
+    check(pool.try_submit([&] {
+              worker_started.store(true);
+              release.wait();
+              ++completed;
+          }),
+          "thread pool accepts work");
+    while (!worker_started.load()) {
+        std::this_thread::yield();
+    }
+    check(pool.try_submit([&] { ++completed; }),
+          "thread pool queues work within capacity");
+    check(!pool.try_submit([] {}),
+          "thread pool rejects work when its queue is full");
+    release_worker.set_value();
+    pool.shutdown();
+    check(completed.load() == 2,
+          "thread pool drains queued work before shutdown");
+    check(!pool.try_submit([] {}),
+          "thread pool rejects work after shutdown");
+}
+
 }  // namespace
 
 int main() {
@@ -580,5 +609,6 @@ int main() {
     test_aof_rewrite();
     test_aof_rewrite_concurrent_write();
     test_aof_rewrite_failure();
+    test_thread_pool_queue();
     std::cout << "Passed " << checks << " unit checks" << std::endl;
 }

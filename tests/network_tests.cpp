@@ -12,6 +12,7 @@
 #include <string>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <netinet/in.h>
 #include <thread>
@@ -193,16 +194,35 @@ struct ChildServer {
         stop();
     }
 
-    void stop() {
+    bool stop() {
         if (pid > 0) {
             kill(pid, SIGTERM);
+            for (int attempt = 0; attempt < 200; ++attempt) {
+                int status = 0;
+                const pid_t result = waitpid(pid, &status, WNOHANG);
+                if (result == pid) {
+                    pid = -1;
+                    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+                }
+                if (result == -1 && errno != EINTR) {
+                    pid = -1;
+                    return false;
+                }
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(10));
+            }
+            kill(pid, SIGKILL);
             waitpid(pid, nullptr, 0);
             pid = -1;
+            return false;
         }
+        return true;
     }
 };
 
-ChildServer start_server(int port, const std::filesystem::path& directory) {
+ChildServer start_server(int port, const std::filesystem::path& directory,
+                         std::size_t worker_count = 4,
+                         std::size_t queue_capacity = 0) {
     ChildServer child;
     child.pid = fork();
     if (child.pid == 0) {
@@ -215,10 +235,27 @@ ChildServer start_server(int port, const std::filesystem::path& directory) {
             dup2(null_fd, STDERR_FILENO);
             close(null_fd);
         }
-        Server server(port);
+        Server server(port, worker_count, queue_capacity);
         _exit(server.start() ? 0 : 1);
     }
     return child;
+}
+
+int connect_raw_client(int port) {
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == -1) {
+        return -1;
+    }
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(static_cast<std::uint16_t>(port));
+    if (connect(fd, reinterpret_cast<sockaddr*>(&address),
+                sizeof(address)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 
 int connect_client(int port) {
@@ -317,6 +354,77 @@ void test_tcp_commands(int port) {
               command(after_disconnect, {"PING"}) == "+PONG\r\n",
           "server remains healthy after client disconnect");
     close(after_disconnect);
+}
+
+void test_simultaneous_clients(int port) {
+    constexpr std::size_t client_count = 24;
+    std::vector<std::string> responses(client_count);
+    std::vector<std::thread> clients;
+    clients.reserve(client_count);
+    for (std::size_t i = 0; i < client_count; ++i) {
+        clients.emplace_back([&, i] {
+            const int client = connect_client(port);
+            if (client == -1) {
+                responses[i] = "connection failed";
+                return;
+            }
+            responses[i] = command(client, {"PING"});
+            close(client);
+        });
+    }
+    for (std::thread& client : clients) {
+        client.join();
+    }
+
+    bool all_succeeded = true;
+    for (const std::string& response : responses) {
+        all_succeeded = all_succeeded && response == "+PONG\r\n";
+    }
+    check(all_succeeded,
+          "worker pool serves many simultaneous client connections");
+}
+
+void test_queue_saturation(ChildServer& server, int port) {
+    const int active_client = connect_client(port);
+    check(active_client != -1,
+          "start client occupying the only worker");
+    const int queued_client = connect_raw_client(port);
+    check(queued_client != -1,
+          "connect client to fill bounded queue");
+    std::string queued_greeting;
+    std::string queued_greeting_raw;
+    check(read_line(queued_client, queued_greeting, queued_greeting_raw) &&
+              queued_greeting == "Hello from MiniRedis!",
+          "queued client receives greeting before worker dispatch");
+
+    const int rejected_client = connect_raw_client(port);
+    check(rejected_client != -1,
+          "connect client while worker queue is saturated");
+    timeval receive_timeout{2, 0};
+    check(setsockopt(rejected_client, SOL_SOCKET, SO_RCVTIMEO,
+                     &receive_timeout, sizeof(receive_timeout)) == 0,
+          "set timeout for saturation rejection response");
+    std::string rejected_greeting;
+    std::string rejected_greeting_raw;
+    check(read_line(rejected_client, rejected_greeting,
+                    rejected_greeting_raw) &&
+              rejected_greeting == "Hello from MiniRedis!",
+          "saturated client receives greeting before rejection");
+    std::string rejection;
+    check(read_frame(rejected_client, rejection) &&
+              rejection == "-ERR server busy\r\n",
+          "queue saturation rejects and closes excess client");
+    close(rejected_client);
+
+    check(server.stop(),
+          "server shuts down gracefully with active and queued clients");
+    char byte = 0;
+    check(recv(active_client, &byte, 1, 0) <= 0,
+          "shutdown closes active client socket");
+    check(recv(queued_client, &byte, 1, 0) <= 0,
+          "shutdown closes queued client socket");
+    close(active_client);
+    close(queued_client);
 }
 
 void test_persistence_error(int port,
@@ -487,7 +595,7 @@ void test_replication(int primary_port, int replica_port,
 }
 
 void test_primary_disconnect(ChildServer& primary, int replica_port) {
-    primary.stop();
+    check(primary.stop(), "primary shuts down gracefully");
     const int replica = connect_client(replica_port);
     check(replica != -1, "connect to replica after primary disconnect");
 
@@ -547,7 +655,14 @@ int main() {
            empty_primary_port == replica_port) {
         empty_primary_port = free_port();
     }
-    check(primary_port > 0 && replica_port > 0 && empty_primary_port > 0,
+    int queue_test_port = free_port();
+    while (queue_test_port == primary_port ||
+           queue_test_port == replica_port ||
+           queue_test_port == empty_primary_port) {
+        queue_test_port = free_port();
+    }
+    check(primary_port > 0 && replica_port > 0 && empty_primary_port > 0 &&
+              queue_test_port > 0,
           "allocate test ports");
 
     const auto root = std::filesystem::path("/tmp") /
@@ -555,9 +670,11 @@ int main() {
     const auto primary_directory = root / "primary";
     const auto replica_directory = root / "replica";
     const auto empty_primary_directory = root / "empty-primary";
+    const auto queue_test_directory = root / "queue-test";
     std::filesystem::create_directories(primary_directory);
     std::filesystem::create_directories(replica_directory);
     std::filesystem::create_directories(empty_primary_directory);
+    std::filesystem::create_directories(queue_test_directory);
 
     {
         ChildServer primary = start_server(primary_port, primary_directory);
@@ -567,12 +684,17 @@ int main() {
         ChildServer empty_primary =
             start_server(empty_primary_port, empty_primary_directory);
         check(empty_primary.pid > 0, "start empty primary server process");
+        ChildServer queue_test =
+            start_server(queue_test_port, queue_test_directory, 1, 1);
+        check(queue_test.pid > 0, "start bounded-queue test server");
         test_tcp_commands(primary_port);
+        test_simultaneous_clients(primary_port);
         test_pub_sub(primary_port);
         test_replication(primary_port, replica_port, replica_directory);
         test_persistence_error(primary_port, primary_directory);
         test_primary_disconnect(primary, replica_port);
         test_empty_snapshot(empty_primary_port, replica_port);
+        test_queue_saturation(queue_test, queue_test_port);
     }
 
     std::filesystem::remove_all(root);

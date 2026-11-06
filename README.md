@@ -8,9 +8,10 @@ not aim to provide Redis compatibility, security, or operational guarantees.
 
 ## Features and architecture
 
-- **TCP server:** listens on port `6380` by default and handles each accepted
-  client on a separate thread. Pass a port to `miniredis` to run another
-  instance, for example `./miniredis 6381`.
+- **TCP server:** listens on port `6380` by default and dispatches accepted
+  clients to a fixed-size worker pool with a bounded queue. The default is
+  four workers and eight queued connections per worker. Configure the worker
+  count with `--workers`, for example `./miniredis 6381 --workers 8`.
 - **RESP protocol:** commands are sent as RESP arrays of bulk strings, and
   responses use RESP simple strings, errors, integers, bulk strings, and
   arrays. The server accepts RESP command frames, not Redis inline/Telnet
@@ -68,11 +69,19 @@ This builds the server, CLI, and benchmark:
 ```
 
 The server listens on `0.0.0.0:6380`. An optional port argument selects a
-different listening port:
+different listening port. `--workers COUNT` configures 1 to 256 client workers;
+the default is 4. The pending-client queue is bounded to eight tasks per
+worker. For example:
 
 ```sh
-./miniredis 6381
+./miniredis 6381 --workers 8
 ```
+
+Each worker processes one client connection at a time. When the bounded queue
+is full, the server returns `-ERR server busy` and closes the excess
+connection. SIGINT and SIGTERM stop accepting clients, shut down active and
+queued sockets to wake blocked workers, drain queued cleanup tasks, and join
+the worker threads before exiting.
 
 ## Supported commands
 
@@ -192,7 +201,8 @@ rewrite, concurrent writes during compaction, Pub/Sub, and replicated
 mutation application. A separate TCP integration suite starts temporary
 server processes to test networking, Pub/Sub, error handling, and
 primary–replica snapshots and streaming, including large and empty snapshots,
-expirations, synchronization-time writes, and snapshot persistence failures:
+expirations, synchronization-time writes, snapshot persistence failures,
+simultaneous clients, bounded-queue saturation, and graceful shutdown:
 
 ```sh
 make test

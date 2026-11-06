@@ -13,13 +13,19 @@ ClientConnection::~ClientConnection() {
 }
 
 int ClientConnection::socket_fd() const {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex);
     return fd;
 }
 
 bool ClientConnection::send(const std::string& data) {
     std::lock_guard<std::mutex> lock(send_mutex);
-    if (closed) {
-        return false;
+    int socket = -1;
+    {
+        std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex);
+        if (closed) {
+            return false;
+        }
+        socket = fd;
     }
 
 #ifdef MSG_NOSIGNAL
@@ -31,7 +37,7 @@ bool ClientConnection::send(const std::string& data) {
     std::size_t sent = 0;
     while (sent < data.size()) {
         const ssize_t result =
-            ::send(fd, data.data() + sent, data.size() - sent, send_flags);
+            ::send(socket, data.data() + sent, data.size() - sent, send_flags);
         if (result == -1) {
             if (errno == EINTR) {
                 continue;
@@ -50,16 +56,19 @@ bool ClientConnection::send(const std::string& data) {
 }
 
 void ClientConnection::shutdown() {
-    std::lock_guard<std::mutex> lock(send_mutex);
+    std::lock_guard<std::mutex> lock(lifecycle_mutex);
     if (!closed) {
         ::shutdown(fd, SHUT_RDWR);
     }
 }
 
 void ClientConnection::close() {
-    std::lock_guard<std::mutex> lock(send_mutex);
+    std::lock_guard<std::mutex> send_lock(send_mutex);
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex);
     if (!closed) {
+        ::shutdown(fd, SHUT_RDWR);
         ::close(fd);
+        fd = -1;
         closed = true;
     }
 }

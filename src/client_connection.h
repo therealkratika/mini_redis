@@ -20,6 +20,7 @@ public:
 private:
     int fd;
     bool closed = false;
+    mutable std::mutex lifecycle_mutex;
     std::mutex send_mutex;
 };
 
