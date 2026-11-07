@@ -183,16 +183,38 @@ The interactive client connects to `localhost:6380`:
 ./miniredis-cli
 ```
 
-The benchmark performs SET and GET request phases over persistent TCP
-connections. It reports requests per second and average request round-trip
+The benchmark runs separate SET and GET phases over persistent TCP connections.
+For each phase it reports successful, failed, and unattempted requests,
+attempted requests per second, average round-trip latency, and p50/p95/p99
 latency:
 
 ```sh
-./miniredis-benchmark --requests 100000 --clients 8
+./miniredis-benchmark --requests 100000 --clients 4 --warmup 100 \
+  --value-size 32
 ```
 
-Options: `--host HOST`, `--port PORT`, `--requests COUNT`, and
-`--clients COUNT`.
+Options: `--host HOST`, `--port PORT`, `--requests COUNT`, `--clients COUNT`,
+`--warmup COUNT`, and `--value-size BYTES`. Request count and clients must be
+positive; warm-up count and value size may be zero. If clients exceeds requests,
+the benchmark uses one client per request.
+
+The reported throughput is attempted requests divided by the measured phase's
+wall-clock time. Latencies cover attempted requests, including a request that
+fails while sending or reading its response; unattempted requests have no
+latency sample. Percentiles use nearest-rank selection. Warm-up operations use
+separate deterministic keys, run before each measured phase, and are excluded
+from its counts and timing; each warm-up phase is sequential on one connection.
+GET warm-up reads the keys created by SET warm-up. The benchmark uses fixed,
+indexed keys and a repeatable `x` payload of the requested size; it prints the
+effective workload settings with each run.
+
+For repeatable comparisons, use the same server configuration and benchmark
+options, run phases on an otherwise idle server, and avoid concurrent benchmark
+processes. Connection setup and warm-up are excluded from measured time, while
+request encoding is done before each request's latency timer starts. Latency
+covers socket send and response reading/validation; the phase throughput
+interval includes client coordination and completion. Results still depend on
+machine load, network conditions, and server state.
 
 ## Tests
 
