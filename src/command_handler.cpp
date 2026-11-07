@@ -5,6 +5,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <utility>
 
 namespace {
@@ -148,12 +149,101 @@ std::string CommandHandler::handle(
         return "+OK\r\n";
     }
 
+    if (command == "MSET") {
+        if (arguments.size() < 3 || arguments.size() % 2 == 0) {
+            return wrong_argument_count(arguments[0]);
+        }
+        if (replication.is_replica()) {
+            return "-READONLY replica accepts writes only from its primary\r\n";
+        }
+
+        std::lock_guard<std::mutex> lock(mutation_mutex);
+        std::vector<std::pair<std::string, std::string>> entries;
+        std::vector<std::vector<std::string>> logged_commands;
+        entries.reserve((arguments.size() - 1) / 2);
+        logged_commands.reserve((arguments.size() - 1) / 2);
+        for (std::size_t i = 1; i < arguments.size(); i += 2) {
+            entries.emplace_back(arguments[i], arguments[i + 1]);
+            logged_commands.push_back(
+                {"SET", arguments[i], arguments[i + 1]});
+        }
+        if (!persistence.append_batch(logged_commands)) {
+            return "-ERR persistence failure\r\n";
+        }
+        storage.set_many(entries);
+        std::vector<std::string> replicated_command{"MSET"};
+        replicated_command.insert(replicated_command.end(),
+                                  arguments.begin() + 1, arguments.end());
+        replication.forward(replicated_command);
+        return "+OK\r\n";
+    }
+
+    if (command == "INCR" || command == "DECR") {
+        if (arguments.size() != 2) {
+            return wrong_argument_count(arguments[0]);
+        }
+        if (replication.is_replica()) {
+            return "-READONLY replica accepts writes only from its primary\r\n";
+        }
+
+        std::lock_guard<std::mutex> lock(mutation_mutex);
+        const auto entry = storage.get_entry(arguments[1]);
+        std::int64_t current = 0;
+        if (entry && !parse_integer(entry->value, current)) {
+            return "-ERR value is not an integer or out of range\r\n";
+        }
+        if ((command == "INCR" &&
+             current == std::numeric_limits<std::int64_t>::max()) ||
+            (command == "DECR" &&
+             current == std::numeric_limits<std::int64_t>::min())) {
+            return "-ERR value is not an integer or out of range\r\n";
+        }
+        const std::int64_t updated =
+            current + (command == "INCR" ? 1 : -1);
+        const std::string updated_value = std::to_string(updated);
+        std::vector<std::vector<std::string>> logged_commands{
+            {"SET", arguments[1], updated_value}};
+        std::optional<std::chrono::system_clock::time_point> expires_at;
+        if (entry && entry->expires_at_ms) {
+            logged_commands.push_back(
+                {"EXPIREAT", arguments[1],
+                 std::to_string(*entry->expires_at_ms)});
+            expires_at = std::chrono::system_clock::time_point(
+                std::chrono::milliseconds(*entry->expires_at_ms));
+        }
+        if (!persistence.append_batch(logged_commands)) {
+            return "-ERR persistence failure\r\n";
+        }
+        storage.set_with_expiry(arguments[1], updated_value, expires_at);
+        if (entry && entry->expires_at_ms) {
+            replication.forward(
+                {"SETEXPIREAT", arguments[1], updated_value,
+                 std::to_string(*entry->expires_at_ms)});
+        } else {
+            replication.forward({"SET", arguments[1], updated_value});
+        }
+        return integer_reply(updated);
+    }
+
     if (command == "GET") {
         if (arguments.size() != 2) {
             return wrong_argument_count(arguments[0]);
         }
         const auto value = storage.get(arguments[1]);
         return value ? bulk_string(*value) : "$-1\r\n";
+    }
+
+    if (command == "MGET") {
+        if (arguments.size() < 2) {
+            return wrong_argument_count(arguments[0]);
+        }
+        std::vector<std::string> keys(arguments.begin() + 1, arguments.end());
+        const auto values = storage.get_many(keys);
+        std::string response = "*" + std::to_string(values.size()) + "\r\n";
+        for (const auto& value : values) {
+            response += value ? bulk_string(*value) : "$-1\r\n";
+        }
+        return response;
     }
 
     if (command == "TTL") {

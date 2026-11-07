@@ -23,23 +23,24 @@ not aim to provide Redis compatibility, security, or operational guarantees.
   remaining whole seconds, `-1` for a key without an expiry, or `-2` for a
   missing/expired key. Expired entries are removed lazily when accessed; there
   is no background expiry thread.
-- **Append-only persistence:** successful `SET`, `DEL`, and expiration changes
-  are recorded as RESP commands in `appendonly.aof` in the server's working
-  directory. The log is replayed at startup. Expiry is recorded as an
-  absolute deadline, so time while the server is stopped counts toward TTL.
-  `REWRITEAOF` compacts the log to the current live keyspace, preserving
-  expiration deadlines.
+- **Append-only persistence:** successful `SET`, `MSET`, `INCR`, `DECR`,
+  `DEL`, and expiration changes are recorded as RESP commands in
+  `appendonly.aof` in the server's working directory. String mutations are
+  persisted as compatible `SET` records (and `EXPIREAT` when needed). The log
+  is replayed at startup. Expiry is recorded as an absolute deadline, so time
+  while the server is stopped counts toward TTL. `REWRITEAOF` compacts the log
+  to the current live keyspace, preserving expiration deadlines.
 - **Pub/Sub:** connected clients can subscribe to channels and receive RESP
   message frames. Subscriptions are in memory and end when their client
   disconnects.
 - **Primary–replica streaming:** a replica can follow a primary with
   `REPLICAOF host port`. The primary first transfers its current key-value
   dataset, including absolute expiration deadlines, then forwards subsequent
-  `SET`, `DEL`, and `EXPIRE` mutations. Snapshot records use RESP command
-  frames, and the primary orders the snapshot before live writes so mutations
-  during synchronization are not lost. The replica replaces its persisted
-  dataset with the snapshot and persists subsequent replicated mutations. It
-  rejects local writes while connected.
+  `SET`, `MSET`, `INCR`, `DECR`, `DEL`, and `EXPIRE` mutations. Snapshot records
+  use RESP command frames, and the primary orders the snapshot before live
+  writes so mutations during synchronization are not lost. The replica
+  replaces its persisted dataset with the snapshot and persists subsequent
+  replicated mutations. It rejects local writes while connected.
 - **CLI and benchmark:** `miniredis-cli` is an interactive local client;
   `miniredis-benchmark` measures SET/GET throughput and average request
   latency.
@@ -92,6 +93,10 @@ Commands are case-insensitive. Keys and values are strings.
 | `PING [message]` | Returns `PONG`, or the message as a bulk string. |
 | `SET key value` | Stores a value; returns `OK`. |
 | `GET key` | Returns the value or a null bulk string if absent. |
+| `MGET key [key ...]` | Returns an array of values or null bulk strings in key order. |
+| `MSET key value [key value ...]` | Atomically stores one or more pairs; returns `OK`. |
+| `INCR key` | Increments a signed 64-bit integer; a missing key starts at `0`. |
+| `DECR key` | Decrements a signed 64-bit integer; a missing key starts at `0`. |
 | `DEL key [key ...]` | Deletes keys and returns the number removed. |
 | `EXPIRE key seconds` | Sets a key's expiry; returns `1` if the key exists, otherwise `0`. |
 | `TTL key` | Returns remaining seconds, `-1` for no expiry, or `-2` when absent/expired. |
@@ -99,6 +104,10 @@ Commands are case-insensitive. Keys and values are strings.
 | `PUBLISH channel message` | Broadcasts a message and returns the number of subscribers. |
 | `REPLICAOF host port` | Configures this server to stream from a primary. |
 | `REWRITEAOF` | Rewrites the AOF to contain only the current live dataset. |
+
+`INCR` and `DECR` reject non-integer values and signed 64-bit overflow or
+underflow. They preserve an existing key expiration. `MGET` returns a null bulk
+string for each missing or expired key.
 
 The CLI accepts one command per input line. For `PUBLISH`, the remainder of
 the line after the channel is treated as the message and may contain spaces.

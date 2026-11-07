@@ -15,6 +15,31 @@ void KeyValueStore::set(const std::string& key, const std::string& value,
     values[key] = std::move(entry);
 }
 
+void KeyValueStore::set_many(
+    const std::vector<std::pair<std::string, std::string>>& entries) {
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const auto& entry : entries) {
+        values[entry.first] = Entry{entry.second, std::nullopt};
+    }
+}
+
+void KeyValueStore::set_with_expiry(
+    const std::string& key, const std::string& value,
+    std::optional<std::chrono::system_clock::time_point> expires_at) {
+    Entry entry{value, std::nullopt};
+    if (expires_at) {
+        const auto steady_now = Clock::now();
+        const auto remaining = *expires_at - std::chrono::system_clock::now();
+        entry.expires_at =
+            remaining <= std::chrono::system_clock::duration::zero()
+                ? steady_now
+                : steady_now +
+                      std::chrono::duration_cast<Clock::duration>(remaining);
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    values[key] = std::move(entry);
+}
+
 std::optional<std::string> KeyValueStore::get(const std::string& key) {
     std::lock_guard<std::mutex> lock(mutex);
     const auto entry = values.find(key);
@@ -22,6 +47,43 @@ std::optional<std::string> KeyValueStore::get(const std::string& key) {
         return std::nullopt;
     }
     return entry->second.value;
+}
+
+std::vector<std::optional<std::string>> KeyValueStore::get_many(
+    const std::vector<std::string>& keys) {
+    std::lock_guard<std::mutex> lock(mutex);
+    std::vector<std::optional<std::string>> results;
+    results.reserve(keys.size());
+    for (const std::string& key : keys) {
+        const auto entry = values.find(key);
+        if (entry == values.end() || expire_if_needed(entry)) {
+            results.emplace_back(std::nullopt);
+        } else {
+            results.emplace_back(entry->second.value);
+        }
+    }
+    return results;
+}
+
+std::optional<KeyValueSnapshotEntry> KeyValueStore::get_entry(
+    const std::string& key) {
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto entry = values.find(key);
+    if (entry == values.end() || expire_if_needed(entry)) {
+        return std::nullopt;
+    }
+
+    KeyValueSnapshotEntry result{key, entry->second.value, std::nullopt};
+    if (entry->second.expires_at) {
+        const auto remaining = *entry->second.expires_at - Clock::now();
+        const auto expires_at = std::chrono::system_clock::now() +
+            std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                remaining);
+        result.expires_at_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                expires_at.time_since_epoch()).count();
+    }
+    return result;
 }
 
 bool KeyValueStore::del(const std::string& key) {

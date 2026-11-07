@@ -71,6 +71,16 @@ bool replay_command(const std::vector<std::string>& arguments,
 AppendOnlyLog::AppendOnlyLog(std::string path) : path(std::move(path)) {}
 
 bool AppendOnlyLog::append(const std::vector<std::string>& arguments) {
+    return append_batch({arguments});
+}
+
+bool AppendOnlyLog::append_batch(
+    const std::vector<std::vector<std::string>>& commands) {
+    std::string encoded;
+    for (const auto& command : commands) {
+        encoded += encode_command(command);
+    }
+
     std::lock_guard<std::mutex> lock(mutex);
     std::error_code error;
     const bool file_exists = std::filesystem::exists(path, error);
@@ -94,7 +104,7 @@ bool AppendOnlyLog::append(const std::vector<std::string>& arguments) {
         return false;
     }
 
-    output << encode_command(arguments);
+    output << encoded;
     output.flush();
     if (!output) {
         output.close();

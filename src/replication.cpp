@@ -362,11 +362,45 @@ bool Replication::apply_replicated(
     }
 
     std::lock_guard<std::mutex> lock(*mutation_mutex);
+    if (arguments[0] == "SETEXPIREAT" && arguments.size() == 4) {
+        // Keep the updated value and its absolute expiry in one stream frame.
+        std::int64_t timestamp_ms = 0;
+        if (!parse_integer(arguments[3], timestamp_ms) ||
+            !valid_system_timestamp_ms(timestamp_ms)) {
+            return false;
+        }
+        const auto expires_at = std::chrono::system_clock::time_point(
+            std::chrono::milliseconds(timestamp_ms));
+        if (!persistence->append_batch(
+                {{"SET", arguments[1], arguments[2]},
+                 {"EXPIREAT", arguments[1], arguments[3]}})) {
+            return false;
+        }
+        storage->set_with_expiry(arguments[1], arguments[2], expires_at);
+        return true;
+    }
     if (arguments[0] == "SET" && arguments.size() == 3) {
         if (!persistence->append(arguments)) {
             return false;
         }
         storage->set(arguments[1], arguments[2]);
+        return true;
+    }
+    if (arguments[0] == "MSET" && arguments.size() >= 3 &&
+        arguments.size() % 2 == 1) {
+        std::vector<std::pair<std::string, std::string>> entries;
+        std::vector<std::vector<std::string>> logged_commands;
+        entries.reserve((arguments.size() - 1) / 2);
+        logged_commands.reserve((arguments.size() - 1) / 2);
+        for (std::size_t i = 1; i < arguments.size(); i += 2) {
+            entries.emplace_back(arguments[i], arguments[i + 1]);
+            logged_commands.push_back(
+                {"SET", arguments[i], arguments[i + 1]});
+        }
+        if (!persistence->append_batch(logged_commands)) {
+            return false;
+        }
+        storage->set_many(entries);
         return true;
     }
     if (arguments[0] == "DEL" && arguments.size() >= 2) {

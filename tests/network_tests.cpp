@@ -298,6 +298,26 @@ void test_tcp_commands(int port) {
           "TCP SET response");
     check(command(client, {"GET", "name"}) == "$7\r\nKratika\r\n",
           "TCP GET response");
+    check(command(client, {"MSET", "multi-a", "one", "multi-b", "two"}) ==
+              "+OK\r\n",
+          "TCP MSET response");
+    check(command(client, {"MGET", "multi-a", "missing", "multi-b"}) ==
+              "*3\r\n$3\r\none\r\n$-1\r\n$3\r\ntwo\r\n",
+          "TCP MGET returns ordered values and null for a missing key");
+    check(command(client, {"MGET"}) ==
+              "-ERR wrong number of arguments for 'mget' command\r\n" &&
+              command(client, {"MSET", "odd", "pair", "key"}) ==
+                  "-ERR wrong number of arguments for 'mset' command\r\n",
+          "TCP MGET and MSET validate argument counts");
+    check(command(client, {"INCR", "network-counter"}) == ":1\r\n" &&
+              command(client, {"INCR", "network-counter"}) == ":2\r\n" &&
+              command(client, {"DECR", "network-counter"}) == ":1\r\n",
+          "TCP INCR and DECR return RESP integers");
+    check(command(client, {"INCR", "multi-b"}) ==
+              "-ERR value is not an integer or out of range\r\n" &&
+              command(client, {"INCR"}) ==
+                  "-ERR wrong number of arguments for 'incr' command\r\n",
+          "TCP integer commands reject invalid values and arity");
     check(command(client, {"DEL", "name"}) == ":1\r\n",
           "TCP DEL response");
     check(command(client, {"GET", "name"}) == "$-1\r\n",
@@ -543,6 +563,19 @@ void test_replication(int primary_port, int replica_port,
           "primary EXPIRE");
     check(command(primary, {"DEL", "delete-key"}) == ":1\r\n",
           "primary DEL");
+    check(command(primary, {"MSET", "replicated-a", "10",
+                            "replicated-b", "20"}) == "+OK\r\n" &&
+              command(primary, {"INCR", "replicated-a"}) == ":11\r\n" &&
+              command(primary, {"DECR", "replicated-b"}) == ":19\r\n",
+          "primary replicates multi-key and integer string commands");
+    check(command(primary, {"SET", "replicated-expiring-counter", "5"}) ==
+              "+OK\r\n" &&
+              command(primary,
+                      {"EXPIRE", "replicated-expiring-counter", "600"}) ==
+                  ":1\r\n" &&
+              command(primary, {"INCR", "replicated-expiring-counter"}) ==
+                  ":6\r\n",
+          "primary increments an expiring replicated value");
 
     const int replica_reader = connect_client(replica_port);
     check(replica_reader != -1, "connect replica reader");
@@ -557,6 +590,29 @@ void test_replication(int primary_port, int replica_port,
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     check(replicated, "replica receives primary SET");
+    bool string_commands_replicated = false;
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        const std::string values = command(
+            replica_reader, {"MGET", "replicated-a", "replicated-b"});
+        if (values == "*2\r\n$2\r\n11\r\n$2\r\n19\r\n") {
+            string_commands_replicated = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    check(string_commands_replicated,
+          "replica applies MSET, INCR, and DECR in order");
+    const std::string expiring_counter =
+        command(replica_reader, {"GET", "replicated-expiring-counter"});
+    check(expiring_counter == "$1\r\n6\r\n",
+          "replica receives the final incremented expiring value");
+    const std::string replicated_counter_ttl =
+        command(replica_reader, {"TTL", "replicated-expiring-counter"});
+    const int replicated_counter_ttl_seconds =
+        std::stoi(replicated_counter_ttl.substr(1));
+    check(replicated_counter_ttl_seconds > 590 &&
+              replicated_counter_ttl_seconds <= 600,
+          "replication preserves the incremented key expiration");
     check(command(replica_reader, {"GET", "existing-key"}) ==
               "$12\r\nfrom-primary\r\n",
           "replica receives keys that predate its connection");
@@ -589,6 +645,13 @@ void test_replication(int primary_port, int replica_port,
     check(command(replica_reader, {"SET", "local", "write"}) ==
               "-READONLY replica accepts writes only from its primary\r\n",
           "replica rejects local writes");
+    check(command(replica_reader, {"MSET", "local-a", "1", "local-b", "2"}) ==
+              "-READONLY replica accepts writes only from its primary\r\n" &&
+              command(replica_reader, {"INCR", "replicated-a"}) ==
+                  "-READONLY replica accepts writes only from its primary\r\n" &&
+              command(replica_reader, {"DECR", "replicated-b"}) ==
+                  "-READONLY replica accepts writes only from its primary\r\n",
+          "replica rejects all new local string mutations");
     close(replica_reader);
     close(primary);
     close(replica_admin);

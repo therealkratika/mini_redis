@@ -6,6 +6,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <unordered_map>
 #include <vector>
 
@@ -19,7 +20,15 @@ class KeyValueStore {
 public:
     void set(const std::string& key, const std::string& value,
              std::optional<std::chrono::milliseconds> ttl = std::nullopt);
+    void set_many(
+        const std::vector<std::pair<std::string, std::string>>& entries);
+    void set_with_expiry(
+        const std::string& key, const std::string& value,
+        std::optional<std::chrono::system_clock::time_point> expires_at);
     std::optional<std::string> get(const std::string& key);
+    std::vector<std::optional<std::string>> get_many(
+        const std::vector<std::string>& keys);
+    std::optional<KeyValueSnapshotEntry> get_entry(const std::string& key);
     bool del(const std::string& key);
     bool exists(const std::string& key);
     std::int64_t ttl_seconds(const std::string& key);

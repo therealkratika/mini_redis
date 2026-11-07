@@ -132,6 +132,70 @@ void test_commands_and_persistence() {
           "SET returns Redis OK");
     check(handler.handle({"GET", "name"}) == "$7\r\nKratika\r\n",
           "GET returns RESP bulk string");
+    check(handler.handle({"MSET", "multi-a", "one", "multi-b", "two"}) ==
+              "+OK\r\n",
+          "MSET writes multiple values");
+    check(handler.handle({"MGET", "multi-a", "missing", "multi-b"}) ==
+              "*3\r\n$3\r\none\r\n$-1\r\n$3\r\ntwo\r\n",
+          "MGET preserves key order and returns null for missing keys");
+    check(handler.handle({"MGET"}) ==
+              "-ERR wrong number of arguments for 'mget' command\r\n",
+          "MGET requires at least one key");
+    check(handler.handle({"MSET", "unpaired", "value", "key"}) ==
+              "-ERR wrong number of arguments for 'mset' command\r\n",
+          "MSET requires key/value pairs");
+    check(handler.handle({"INCR", "counter"}) == ":1\r\n" &&
+              handler.handle({"INCR", "counter"}) == ":2\r\n" &&
+              handler.handle({"DECR", "counter"}) == ":1\r\n",
+          "INCR and DECR return updated integer values");
+    check(handler.handle({"INCR", "multi-b"}) ==
+              "-ERR value is not an integer or out of range\r\n",
+          "INCR rejects non-integer values");
+    check(handler.handle({"INCR"}) ==
+              "-ERR wrong number of arguments for 'incr' command\r\n" &&
+              handler.handle({"DECR", "counter", "extra"}) ==
+                  "-ERR wrong number of arguments for 'decr' command\r\n",
+          "INCR and DECR validate argument counts");
+    check(handler.handle({"SET", "max-integer", "9223372036854775807"}) ==
+              "+OK\r\n" &&
+              handler.handle({"INCR", "max-integer"}) ==
+                  "-ERR value is not an integer or out of range\r\n" &&
+              handler.handle({"GET", "max-integer"}) ==
+                  "$19\r\n9223372036854775807\r\n",
+          "INCR rejects signed integer overflow without changing the value");
+    check(handler.handle({"SET", "min-integer", "-9223372036854775808"}) ==
+              "+OK\r\n" &&
+              handler.handle({"DECR", "min-integer"}) ==
+                  "-ERR value is not an integer or out of range\r\n" &&
+              handler.handle({"GET", "min-integer"}) ==
+                  "$20\r\n-9223372036854775808\r\n",
+          "DECR rejects signed integer underflow without changing the value");
+    check(handler.handle({"SET", "expiring-counter", "4"}) == "+OK\r\n" &&
+              handler.handle({"EXPIRE", "expiring-counter", "30"}) ==
+                  ":1\r\n" &&
+              handler.handle({"INCR", "expiring-counter"}) == ":5\r\n",
+          "INCR updates an expiring value");
+    const std::string expiring_counter_ttl =
+        handler.handle({"TTL", "expiring-counter"});
+    check(expiring_counter_ttl == ":30\r\n" ||
+              expiring_counter_ttl == ":29\r\n",
+          "INCR preserves the existing expiration");
+
+    std::vector<std::thread> incrementers;
+    for (int worker = 0; worker < 4; ++worker) {
+        incrementers.emplace_back([&handler] {
+            for (int i = 0; i < 100; ++i) {
+                handler.handle({"INCR", "concurrent-counter"});
+            }
+        });
+    }
+    for (auto& incrementer : incrementers) {
+        incrementer.join();
+    }
+    check(handler.handle({"GET", "concurrent-counter"}) ==
+              "$3\r\n400\r\n",
+          "concurrent INCR commands do not lose updates");
+
     check(handler.handle({"TTL", "name"}) == ":-1\r\n",
           "TTL returns -1 without expiry");
     check(handler.handle({"EXPIRE", "name", "30"}) == ":1\r\n",
@@ -160,6 +224,17 @@ void test_commands_and_persistence() {
           "persistence write failure returns Redis error");
     check(!storage.exists("failure"),
           "failed persistent SET leaves storage unchanged");
+    check(failed_handler.handle(
+              {"MSET", "batch-failure-a", "a", "batch-failure-b", "b"}) ==
+              "-ERR persistence failure\r\n" &&
+              !storage.exists("batch-failure-a") &&
+              !storage.exists("batch-failure-b"),
+          "failed MSET persistence leaves the complete batch unchanged");
+    storage.set("failed-increment", "8");
+    check(failed_handler.handle({"INCR", "failed-increment"}) ==
+              "-ERR persistence failure\r\n" &&
+              storage.get("failed-increment") == "8",
+          "failed INCR persistence leaves the value unchanged");
 
     check(log.append({"SET", "persist", "recovered"}),
           "append persistence SET record");
@@ -175,6 +250,15 @@ void test_commands_and_persistence() {
     check(recovery_log.replay(recovered), "replay append-only log");
     check(recovered.get("persist") == "recovered",
           "replay restores stored value");
+    check(recovered.get("multi-a") == "one" &&
+              recovered.get("multi-b") == "two",
+          "AOF replay restores MSET values");
+    check(recovered.get("counter") == "1" &&
+              recovered.get("concurrent-counter") == "400",
+          "AOF replay restores incremented values");
+    check(recovered.get("expiring-counter") == "5" &&
+              recovered.ttl_seconds("expiring-counter") > 0,
+          "AOF replay preserves expiration after INCR");
     check(recovered.ttl_seconds("persist") > 0,
           "replay restores absolute expiration");
     check(!recovered.exists("deleted"), "replay applies deletion");
@@ -223,6 +307,14 @@ void test_replication_apply() {
 
     check(replication.apply_replicated({"SET", "replicated", "value"}),
           "replication applies SET");
+    check(replication.apply_replicated(
+              {"MSET", "batch-a", "10", "batch-b", "20"}) &&
+              replication.apply_replicated({"SET", "batch-a", "11"}) &&
+              replication.apply_replicated({"SET", "batch-b", "19"}),
+          "replication applies MSET and resulting integer updates");
+    check(storage->get("batch-a") == "11" &&
+              storage->get("batch-b") == "19",
+          "replicated string commands preserve final values");
     check(replication.apply_replicated({"EXPIREAT", "replicated",
                                         "4102444800000"}),
           "replication applies absolute expiry");
@@ -238,6 +330,9 @@ void test_replication_apply() {
           "replication log replays successfully");
     check(!recovered.exists("replicated"),
           "replicated log preserves final deleted state");
+    check(recovered.get("batch-a") == "11" &&
+              recovered.get("batch-b") == "19",
+          "replicated string mutations replay from AOF");
 
     auto failed_log =
         std::make_shared<AppendOnlyLog>(path + "/missing/aof");
