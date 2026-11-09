@@ -10,10 +10,15 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
+#include <chrono>
+#include <condition_variable>
 #include <iostream>
 #include <memory>
 #include <poll.h>
 #include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
 #include <vector>
 #include <limits>
 #include <sys/socket.h>
@@ -58,6 +63,115 @@ private:
     struct sigaction previous_interrupt {};
     struct sigaction previous_terminate {};
     bool installed = false;
+};
+
+class ExpirationWorker {
+public:
+    ExpirationWorker(std::shared_ptr<KeyValueStore> storage,
+                     std::shared_ptr<AppendOnlyLog> persistence,
+                     std::shared_ptr<std::mutex> mutation_mutex,
+                     std::shared_ptr<Replication> replication)
+        : storage(std::move(storage)), persistence(std::move(persistence)),
+          mutation_mutex(std::move(mutation_mutex)),
+          replication(std::move(replication)) {}
+
+    ~ExpirationWorker() {
+        stop();
+    }
+
+    bool start() {
+        try {
+            worker = std::thread([this] { run(); });
+        } catch (const std::system_error& error) {
+            std::cerr << "Failed to start expiration worker: "
+                      << error.what() << std::endl;
+            return false;
+        }
+        return true;
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(wait_mutex);
+            stopping = true;
+        }
+        condition.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+
+private:
+    void run() {
+        std::unique_lock<std::mutex> lock(wait_mutex);
+        while (!stopping) {
+            if (condition.wait_for(lock, std::chrono::seconds(1),
+                                   [this] { return stopping; })) {
+                break;
+            }
+            lock.unlock();
+            try {
+                expire_due_keys();
+            } catch (const std::exception& error) {
+                std::cerr << "Expiration cleanup failed: " << error.what()
+                          << std::endl;
+            } catch (...) {
+                std::cerr << "Expiration cleanup failed unexpectedly"
+                          << std::endl;
+            }
+            lock.lock();
+        }
+    }
+
+    void expire_due_keys() {
+        std::lock_guard<std::mutex> mutation_lock(*mutation_mutex);
+        const std::vector<std::string> expired = storage->expired_keys();
+        if (expired.empty()) {
+            return;
+        }
+
+        constexpr std::size_t maximum_frame_size = 1024 * 1024;
+        std::vector<std::string> deletion{"DEL"};
+        std::size_t encoded_size = 32;
+        auto flush = [this](const std::vector<std::string>& command) {
+            if (command.size() < 2) {
+                return;
+            }
+            if (!persistence->append(command)) {
+                std::cerr << "Unable to persist expired-key cleanup"
+                          << std::endl;
+                return;
+            }
+            for (std::size_t i = 1; i < command.size(); ++i) {
+                storage->remove_if_expired(command[i]);
+            }
+            replication->forward(command);
+        };
+
+        for (const std::string& key : expired) {
+            const std::size_t argument_size =
+                key.size() + std::to_string(key.size()).size() + 5;
+            if (deletion.size() > 1 &&
+                (argument_size > maximum_frame_size ||
+                 encoded_size > maximum_frame_size - argument_size)) {
+                flush(deletion);
+                deletion = {"DEL"};
+                encoded_size = 32;
+            }
+            deletion.push_back(key);
+            encoded_size += argument_size;
+        }
+        flush(deletion);
+    }
+
+    std::shared_ptr<KeyValueStore> storage;
+    std::shared_ptr<AppendOnlyLog> persistence;
+    std::shared_ptr<std::mutex> mutation_mutex;
+    std::shared_ptr<Replication> replication;
+    std::mutex wait_mutex;
+    std::condition_variable condition;
+    bool stopping = false;
+    std::thread worker;
 };
 
 bool configure_client_socket(int socket_fd) {
@@ -214,6 +328,12 @@ bool Server::start() {
         return false;
     }
 
+    ExpirationWorker expiration_worker(storage, persistence, mutation_mutex,
+                                       replication);
+    if (!expiration_worker.start()) {
+        return false;
+    }
+
     const int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd == -1) {
         perror("socket");
@@ -330,6 +450,7 @@ bool Server::start() {
             entry.second->shutdown();
         }
     }
+    expiration_worker.stop();
     workers->shutdown();
 
     return success;

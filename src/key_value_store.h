@@ -32,6 +32,8 @@ public:
     bool del(const std::string& key);
     bool exists(const std::string& key);
     std::int64_t ttl_seconds(const std::string& key);
+    std::vector<std::string> expired_keys();
+    bool remove_if_expired(const std::string& key);
     bool expire_at(const std::string& key,
                    std::chrono::system_clock::time_point expires_at);
     std::vector<KeyValueSnapshotEntry> snapshot();

@@ -115,6 +115,24 @@ std::int64_t KeyValueStore::ttl_seconds(const std::string& key) {
     return std::chrono::duration_cast<std::chrono::seconds>(remaining).count();
 }
 
+std::vector<std::string> KeyValueStore::expired_keys() {
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto now = Clock::now();
+    std::vector<std::string> keys;
+    for (const auto& entry : values) {
+        if (entry.second.expires_at && now >= *entry.second.expires_at) {
+            keys.push_back(entry.first);
+        }
+    }
+    return keys;
+}
+
+bool KeyValueStore::remove_if_expired(const std::string& key) {
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto entry = values.find(key);
+    return entry != values.end() && expire_if_needed(entry);
+}
+
 bool KeyValueStore::expire_at(
     const std::string& key,
     std::chrono::system_clock::time_point expires_at) {

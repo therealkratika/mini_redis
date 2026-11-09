@@ -21,15 +21,16 @@ not aim to provide Redis compatibility, security, or operational guarantees.
   networking layer.
 - **TTL:** `EXPIRE key seconds` assigns a relative expiry; `TTL key` returns
   remaining whole seconds, `-1` for a key without an expiry, or `-2` for a
-  missing/expired key. Expired entries are removed lazily when accessed; there
-  is no background expiry thread.
+  missing/expired key. Expired entries are removed lazily when accessed and by
+  a background worker that checks once per second.
 - **Append-only persistence:** successful `SET`, `MSET`, `INCR`, `DECR`,
   `DEL`, and expiration changes are recorded as RESP commands in
   `appendonly.aof` in the server's working directory. String mutations are
   persisted as compatible `SET` records (and `EXPIREAT` when needed). The log
-  is replayed at startup. Expiry is recorded as an absolute deadline, so time
-  while the server is stopped counts toward TTL. `REWRITEAOF` compacts the log
-  to the current live keyspace, preserving expiration deadlines.
+  is replayed at startup. Expiry is recorded as an absolute deadline, and the
+  background worker persists expired-key cleanup as `DEL`. Time while the
+  server is stopped counts toward TTL. `REWRITEAOF` compacts the log to the
+  current live keyspace, preserving expiration deadlines.
 - **Pub/Sub:** connected clients can subscribe to channels and receive RESP
   message frames. Subscriptions are in memory and end when their client
   disconnects.
@@ -40,7 +41,8 @@ not aim to provide Redis compatibility, security, or operational guarantees.
   use RESP command frames, and the primary orders the snapshot before live
   writes so mutations during synchronization are not lost. The replica
   replaces its persisted dataset with the snapshot and persists subsequent
-  replicated mutations. It rejects local writes while connected.
+  replicated mutations, including background expiration deletions. It rejects
+  local writes while connected.
 - **CLI and benchmark:** `miniredis-cli` is an interactive local client;
   `miniredis-benchmark` measures SET/GET throughput and average request
   latency.

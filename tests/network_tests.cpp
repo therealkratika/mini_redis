@@ -8,7 +8,9 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -291,6 +293,55 @@ std::string command(int fd, const std::vector<std::string>& arguments) {
     return read_frame(fd, response) ? response : std::string{};
 }
 
+bool aof_contains_del(const std::filesystem::path& path,
+                      const std::string& key) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        return false;
+    }
+    const std::string contents((std::istreambuf_iterator<char>(input)),
+                               std::istreambuf_iterator<char>());
+    const std::string record =
+        "*2\r\n$3\r\nDEL\r\n$" + std::to_string(key.size()) + "\r\n" +
+        key + "\r\n";
+    return contents.find(record) != std::string::npos;
+}
+
+bool wait_for_aof_del(const std::filesystem::path& path,
+                      const std::string& key) {
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        if (aof_contains_del(path, key)) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return false;
+}
+
+void test_background_expiration(ChildServer& server, int port,
+                                const std::filesystem::path& directory) {
+    const std::string key = "background-expiration-no-access";
+    const int client = connect_client(port);
+    check(client != -1, "connect for background expiration test");
+    check(command(client, {"SET", key, "value"}) == "+OK\r\n" &&
+              command(client, {"EXPIRE", key, "1"}) == ":1\r\n",
+          "set key with short expiration");
+    close(client);
+
+    check(wait_for_aof_del(directory / "appendonly.aof", key),
+          "background worker persists expiry without a key access");
+    check(server.stop(), "stop server after background expiration");
+    server = start_server(port, directory);
+    check(server.pid > 0, "restart server after background expiration");
+
+    const int restarted_client = connect_client(port);
+    check(restarted_client != -1,
+          "connect after restart following background expiration");
+    check(command(restarted_client, {"GET", key}) == "$-1\r\n",
+          "expired key does not reappear after restart");
+    close(restarted_client);
+}
+
 void test_tcp_commands(int port) {
     const int client = connect_client(port);
     check(client != -1, "connect to server");
@@ -498,6 +549,7 @@ void test_pub_sub(int port) {
 }
 
 void test_replication(int primary_port, int replica_port,
+                      const std::filesystem::path& primary_directory,
                       const std::filesystem::path& replica_directory) {
     const int primary = connect_client(primary_port);
     check(primary != -1, "connect primary");
@@ -640,6 +692,12 @@ void test_replication(int primary_port, int replica_port,
               "$11\r\nshort-lived\r\n",
           "replica receives primary EXPIRE");
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    check(wait_for_aof_del(primary_directory / "appendonly.aof",
+                           "expiring-key"),
+          "primary persists its background expiration");
+    check(wait_for_aof_del(replica_directory / "appendonly.aof",
+                           "expiring-key"),
+          "replica persists the replicated background expiration");
     check(command(replica_reader, {"GET", "expiring-key"}) == "$-1\r\n",
           "replicated expiration removes key");
     check(command(replica_reader, {"SET", "local", "write"}) ==
@@ -724,8 +782,15 @@ int main() {
            queue_test_port == empty_primary_port) {
         queue_test_port = free_port();
     }
+    int expiration_test_port = free_port();
+    while (expiration_test_port == primary_port ||
+           expiration_test_port == replica_port ||
+           expiration_test_port == empty_primary_port ||
+           expiration_test_port == queue_test_port) {
+        expiration_test_port = free_port();
+    }
     check(primary_port > 0 && replica_port > 0 && empty_primary_port > 0 &&
-              queue_test_port > 0,
+              queue_test_port > 0 && expiration_test_port > 0,
           "allocate test ports");
 
     const auto root = std::filesystem::path("/tmp") /
@@ -734,10 +799,12 @@ int main() {
     const auto replica_directory = root / "replica";
     const auto empty_primary_directory = root / "empty-primary";
     const auto queue_test_directory = root / "queue-test";
+    const auto expiration_test_directory = root / "expiration-test";
     std::filesystem::create_directories(primary_directory);
     std::filesystem::create_directories(replica_directory);
     std::filesystem::create_directories(empty_primary_directory);
     std::filesystem::create_directories(queue_test_directory);
+    std::filesystem::create_directories(expiration_test_directory);
 
     {
         ChildServer primary = start_server(primary_port, primary_directory);
@@ -750,10 +817,16 @@ int main() {
         ChildServer queue_test =
             start_server(queue_test_port, queue_test_directory, 1, 1);
         check(queue_test.pid > 0, "start bounded-queue test server");
+        ChildServer expiration_test =
+            start_server(expiration_test_port, expiration_test_directory);
+        check(expiration_test.pid > 0, "start expiration test server");
         test_tcp_commands(primary_port);
+        test_background_expiration(expiration_test, expiration_test_port,
+                                   expiration_test_directory);
         test_simultaneous_clients(primary_port);
         test_pub_sub(primary_port);
-        test_replication(primary_port, replica_port, replica_directory);
+        test_replication(primary_port, replica_port, primary_directory,
+                         replica_directory);
         test_persistence_error(primary_port, primary_directory);
         test_primary_disconnect(primary, replica_port);
         test_empty_snapshot(empty_primary_port, replica_port);
