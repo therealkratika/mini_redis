@@ -19,7 +19,8 @@ class Replication {
 public:
     Replication(std::shared_ptr<KeyValueStore> storage,
                 std::shared_ptr<AppendOnlyLog> persistence,
-                std::shared_ptr<std::mutex> mutation_mutex);
+                std::shared_ptr<std::mutex> mutation_mutex,
+                std::string password = {});
     ~Replication();
 
     bool register_replica(const std::shared_ptr<ClientConnection>& client);
@@ -42,6 +43,7 @@ private:
     std::shared_ptr<KeyValueStore> storage;
     std::shared_ptr<AppendOnlyLog> persistence;
     std::shared_ptr<std::mutex> mutation_mutex;
+    std::string password;
     mutable std::mutex mutex;
     std::mutex replica_setup_mutex;
     std::unordered_set<ClientConnection*> replica_clients;

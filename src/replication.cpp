@@ -144,9 +144,11 @@ bool read_snapshot(int socket_fd,
 
 Replication::Replication(std::shared_ptr<KeyValueStore> storage,
                          std::shared_ptr<AppendOnlyLog> persistence,
-                         std::shared_ptr<std::mutex> mutation_mutex)
+                         std::shared_ptr<std::mutex> mutation_mutex,
+                         std::string password)
     : storage(std::move(storage)), persistence(std::move(persistence)),
-      mutation_mutex(std::move(mutation_mutex)) {}
+      mutation_mutex(std::move(mutation_mutex)),
+      password(std::move(password)) {}
 
 Replication::~Replication() {
     std::lock_guard<std::mutex> lock(replica_setup_mutex);
@@ -302,6 +304,21 @@ bool Replication::become_replica(const std::string& host,
         error = "invalid primary greeting or handshake failed";
         upstream->close();
         return false;
+    }
+
+    if (!password.empty()) {
+        if (!upstream->send(encode_command({"AUTH", password}))) {
+            error = "primary authentication failed";
+            upstream->close();
+            return false;
+        }
+        std::string authentication_response;
+        if (!read_line(socket_fd, authentication_response) ||
+            authentication_response != "+OK\r\n") {
+            error = "primary authentication failed";
+            upstream->close();
+            return false;
+        }
     }
 
     replica_mode.store(true);

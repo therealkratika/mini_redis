@@ -17,7 +17,8 @@ public:
     CommandHandler(KeyValueStore& storage, AppendOnlyLog& persistence,
                    std::mutex& mutation_mutex, PubSub& pub_sub,
                    Replication& replication,
-                   std::shared_ptr<ClientConnection> client);
+                   std::shared_ptr<ClientConnection> client,
+                   std::string password = {});
     std::string handle(const std::vector<std::string>& arguments);
 
 private:
@@ -27,6 +28,8 @@ private:
     PubSub& pub_sub;
     Replication& replication;
     std::shared_ptr<ClientConnection> client;
+    std::string password;
+    bool authenticated;
 };
 
 #endif

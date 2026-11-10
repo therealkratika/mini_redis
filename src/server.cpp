@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <chrono>
 #include <condition_variable>
+#include <cctype>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <poll.h>
@@ -28,6 +30,21 @@
 namespace {
 
 volatile std::sig_atomic_t shutdown_requested = 0;
+
+std::string configured_password() {
+    const char* password = std::getenv("MINIREDIS_PASSWORD");
+    return password == nullptr ? std::string{} : std::string(password);
+}
+
+bool is_auth_command(const std::vector<std::string>& arguments) {
+    if (arguments.empty() || arguments[0].size() != 4) {
+        return false;
+    }
+    return std::toupper(static_cast<unsigned char>(arguments[0][0])) == 'A' &&
+           std::toupper(static_cast<unsigned char>(arguments[0][1])) == 'U' &&
+           std::toupper(static_cast<unsigned char>(arguments[0][2])) == 'T' &&
+           std::toupper(static_cast<unsigned char>(arguments[0][3])) == 'H';
+}
 
 void request_shutdown(int) {
     shutdown_requested = 1;
@@ -192,11 +209,12 @@ void handle_client(const std::shared_ptr<ClientConnection>& client,
                    const std::shared_ptr<AppendOnlyLog>& persistence,
                    const std::shared_ptr<std::mutex>& mutation_mutex,
                    const std::shared_ptr<PubSub>& pub_sub,
-                   const std::shared_ptr<Replication>& replication) {
+                   const std::shared_ptr<Replication>& replication,
+                   const std::string& password) {
     char buffer[1024];
     std::string pending;
     CommandHandler command_handler(*storage, *persistence, *mutation_mutex,
-                                   *pub_sub, *replication, client);
+                                   *pub_sub, *replication, client, password);
     while (true) {
         const ssize_t received =
             recv(client->socket_fd(), buffer, sizeof(buffer), 0);
@@ -243,11 +261,15 @@ void handle_client(const std::shared_ptr<ClientConnection>& client,
                 break;
             }
 
-            std::cout << "Received command:";
-            for (const std::string& argument : arguments) {
-                std::cout << ' ' << argument;
+            if (is_auth_command(arguments)) {
+                std::cout << "Received AUTH command" << std::endl;
+            } else {
+                std::cout << "Received command:";
+                for (const std::string& argument : arguments) {
+                    std::cout << ' ' << argument;
+                }
+                std::cout << std::endl;
             }
-            std::cout << std::endl;
 
             pending.erase(0, consumed);
             const std::string response = command_handler.handle(arguments);
@@ -278,18 +300,19 @@ Server::Server(int port, std::size_t worker_count,
                                 ? std::numeric_limits<std::size_t>::max()
                                 : worker_count * 8)
                          : queue_capacity),
+      password(configured_password()),
       storage(std::make_shared<KeyValueStore>()),
       persistence(std::make_shared<AppendOnlyLog>()),
       mutation_mutex(std::make_shared<std::mutex>()),
       pub_sub(std::make_shared<PubSub>()),
       replication(std::make_shared<Replication>(
-          storage, persistence, mutation_mutex)) {}
+          storage, persistence, mutation_mutex, password)) {}
 
 void Server::process_client(
     const std::shared_ptr<ClientConnection>& client) {
     try {
         handle_client(client, storage, persistence, mutation_mutex, pub_sub,
-                      replication);
+                      replication, password);
     } catch (const std::exception& error) {
         std::cerr << "Client task failed: " << error.what() << std::endl;
     } catch (...) {

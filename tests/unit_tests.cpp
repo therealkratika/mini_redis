@@ -127,6 +127,21 @@ void test_commands_and_persistence() {
     auto client = std::make_shared<ClientConnection>(sockets[0]);
     CommandHandler handler(storage, log, *mutation_mutex, pub_sub,
                            *replication, client);
+    CommandHandler auth_handler(storage, log, *mutation_mutex, pub_sub,
+                                *replication, client, "unit-test-secret");
+    check(auth_handler.handle({"PING"}) == "+PONG\r\n" &&
+              auth_handler.handle({"GET", "name"}) ==
+                  "-NOAUTH Authentication required.\r\n",
+          "unauthenticated handler permits PING but gates data commands");
+    check(auth_handler.handle({"AUTH", "incorrect"}) ==
+                  "-ERR invalid password\r\n" &&
+              auth_handler.handle({"SET", "auth-key", "value"}) ==
+                  "-NOAUTH Authentication required.\r\n",
+          "invalid AUTH does not grant data access");
+    check(auth_handler.handle({"AUTH", "unit-test-secret"}) == "+OK\r\n" &&
+              auth_handler.handle({"SET", "auth-key", "value"}) ==
+                  "+OK\r\n",
+          "valid AUTH grants access to data commands");
 
     check(handler.handle({"SET", "name", "Kratika"}) == "+OK\r\n",
           "SET returns Redis OK");

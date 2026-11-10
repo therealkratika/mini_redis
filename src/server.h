@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 class ClientConnection;
@@ -25,6 +26,7 @@ private:
     int port;
     std::size_t worker_count;
     std::size_t queue_capacity;
+    std::string password;
     std::shared_ptr<KeyValueStore> storage;
     std::shared_ptr<AppendOnlyLog> persistence;
     std::shared_ptr<std::mutex> mutation_mutex;

@@ -43,16 +43,32 @@ bool parse_integer(const std::string& text, std::int64_t& value) {
     return begin != end && result.ec == std::errc{} && result.ptr == end;
 }
 
+bool constant_time_equal(const std::string& left,
+                         const std::string& right) {
+    std::size_t difference = left.size() ^ right.size();
+    const std::size_t length = std::max(left.size(), right.size());
+    for (std::size_t i = 0; i < length; ++i) {
+        const unsigned char left_byte =
+            i < left.size() ? static_cast<unsigned char>(left[i]) : 0;
+        const unsigned char right_byte =
+            i < right.size() ? static_cast<unsigned char>(right[i]) : 0;
+        difference |= left_byte ^ right_byte;
+    }
+    return difference == 0;
+}
+
 }  // namespace
 
 CommandHandler::CommandHandler(KeyValueStore& storage,
                                AppendOnlyLog& persistence,
                                std::mutex& mutation_mutex, PubSub& pub_sub,
                                Replication& replication,
-                               std::shared_ptr<ClientConnection> client)
+                               std::shared_ptr<ClientConnection> client,
+                               std::string password)
     : storage(storage), persistence(persistence),
       mutation_mutex(mutation_mutex), pub_sub(pub_sub),
-      replication(replication), client(std::move(client)) {}
+      replication(replication), client(std::move(client)),
+      password(std::move(password)), authenticated(this->password.empty()) {}
 
 std::string CommandHandler::handle(
     const std::vector<std::string>& arguments) {
@@ -67,6 +83,23 @@ std::string CommandHandler::handle(
     }
 
     const std::string command = uppercase(arguments[0]);
+    if (command == "AUTH") {
+        if (arguments.size() != 2) {
+            return wrong_argument_count(arguments[0]);
+        }
+        if (password.empty()) {
+            return "-ERR AUTH called but no password is configured\r\n";
+        }
+        if (!constant_time_equal(arguments[1], password)) {
+            return "-ERR invalid password\r\n";
+        }
+        authenticated = true;
+        return "+OK\r\n";
+    }
+    if (!authenticated && command != "PING") {
+        return "-NOAUTH Authentication required.\r\n";
+    }
+
     if (command == "REPLICA") {
         if (arguments.size() != 1) {
             return wrong_argument_count(arguments[0]);

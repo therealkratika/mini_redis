@@ -24,6 +24,7 @@
 namespace {
 
 int checks = 0;
+const std::string test_password = "network-test-secret";
 
 void check(bool condition, const char* message) {
     ++checks;
@@ -345,6 +346,9 @@ void test_background_expiration(ChildServer& server, int port,
 void test_tcp_commands(int port) {
     const int client = connect_client(port);
     check(client != -1, "connect to server");
+    check(command(client, {"AUTH", "unused"}) ==
+              "-ERR AUTH called but no password is configured\r\n",
+          "AUTH reports when authentication is disabled");
     check(command(client, {"SET", "name", "Kratika"}) == "+OK\r\n",
           "TCP SET response");
     check(command(client, {"GET", "name"}) == "$7\r\nKratika\r\n",
@@ -425,6 +429,76 @@ void test_tcp_commands(int port) {
               command(after_disconnect, {"PING"}) == "+PONG\r\n",
           "server remains healthy after client disconnect");
     close(after_disconnect);
+}
+
+void test_authentication(int primary_port, int replica_port) {
+    const int client = connect_client(primary_port);
+    check(client != -1, "connect to authenticated primary");
+    check(command(client, {"PING"}) == "+PONG\r\n",
+          "PING is allowed before authentication");
+    check(command(client, {"GET", "auth-key"}) ==
+              "-NOAUTH Authentication required.\r\n",
+          "data commands require authentication");
+    check(command(client, {"SET", "auth-key", "value"}) ==
+              "-NOAUTH Authentication required.\r\n",
+          "writes require authentication");
+    check(command(client, {"AUTH"}) ==
+              "-ERR wrong number of arguments for 'auth' command\r\n" &&
+              command(client, {"AUTH", "wrong-password"}) ==
+                  "-ERR invalid password\r\n",
+          "AUTH validates arity and rejects invalid credentials");
+    check(command(client, {"SET", "auth-key", "value"}) ==
+              "-NOAUTH Authentication required.\r\n",
+          "invalid credentials do not authenticate the connection");
+    check(command(client, {"AUTH", test_password}) == "+OK\r\n" &&
+              command(client, {"SET", "auth-key", "replicated-value"}) ==
+                  "+OK\r\n",
+          "valid credentials authenticate the connection");
+    close(client);
+
+    const int separate_client = connect_client(primary_port);
+    check(separate_client != -1, "connect second authenticated client");
+    check(command(separate_client, {"GET", "auth-key"}) ==
+              "-NOAUTH Authentication required.\r\n",
+          "authentication state is isolated per connection");
+    check(command(separate_client, {"AUTH", test_password}) == "+OK\r\n" &&
+              command(separate_client, {"GET", "auth-key"}) ==
+                  "$16\r\nreplicated-value\r\n",
+          "authenticated connection can read protected data");
+    close(separate_client);
+
+    const int replica_admin = connect_client(replica_port);
+    check(replica_admin != -1, "connect to authenticated replica");
+    check(command(replica_admin,
+                  {"REPLICAOF", "127.0.0.1",
+                   std::to_string(primary_port)}) ==
+              "-NOAUTH Authentication required.\r\n",
+          "replication configuration requires authentication");
+    check(command(replica_admin, {"AUTH", test_password}) == "+OK\r\n" &&
+              command(replica_admin,
+                      {"REPLICAOF", "127.0.0.1",
+                       std::to_string(primary_port)}) == "+OK\r\n",
+          "authenticated replica can configure its primary");
+    close(replica_admin);
+
+    const int replica_reader = connect_client(replica_port);
+    check(replica_reader != -1, "connect to authenticated replica reader");
+    check(command(replica_reader, {"GET", "auth-key"}) ==
+              "-NOAUTH Authentication required.\r\n",
+          "replica requires client authentication too");
+    check(command(replica_reader, {"AUTH", test_password}) == "+OK\r\n",
+          "client authenticates to replica");
+    std::string replicated_value;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        replicated_value = command(replica_reader, {"GET", "auth-key"});
+        if (replicated_value == "$16\r\nreplicated-value\r\n") {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    check(replicated_value == "$16\r\nreplicated-value\r\n",
+          "replica authenticates upstream and receives the snapshot");
+    close(replica_reader);
 }
 
 void test_simultaneous_clients(int port) {
@@ -766,6 +840,7 @@ void test_empty_snapshot(int empty_primary_port, int replica_port) {
 }  // namespace
 
 int main() {
+    unsetenv("MINIREDIS_PASSWORD");
     const int primary_port = free_port();
     int replica_port = free_port();
     while (replica_port == primary_port) {
@@ -789,8 +864,26 @@ int main() {
            expiration_test_port == queue_test_port) {
         expiration_test_port = free_port();
     }
+    int auth_primary_port = free_port();
+    while (auth_primary_port == primary_port ||
+           auth_primary_port == replica_port ||
+           auth_primary_port == empty_primary_port ||
+           auth_primary_port == queue_test_port ||
+           auth_primary_port == expiration_test_port) {
+        auth_primary_port = free_port();
+    }
+    int auth_replica_port = free_port();
+    while (auth_replica_port == primary_port ||
+           auth_replica_port == replica_port ||
+           auth_replica_port == empty_primary_port ||
+           auth_replica_port == queue_test_port ||
+           auth_replica_port == expiration_test_port ||
+           auth_replica_port == auth_primary_port) {
+        auth_replica_port = free_port();
+    }
     check(primary_port > 0 && replica_port > 0 && empty_primary_port > 0 &&
-              queue_test_port > 0 && expiration_test_port > 0,
+              queue_test_port > 0 && expiration_test_port > 0 &&
+              auth_primary_port > 0 && auth_replica_port > 0,
           "allocate test ports");
 
     const auto root = std::filesystem::path("/tmp") /
@@ -800,11 +893,15 @@ int main() {
     const auto empty_primary_directory = root / "empty-primary";
     const auto queue_test_directory = root / "queue-test";
     const auto expiration_test_directory = root / "expiration-test";
+    const auto auth_primary_directory = root / "auth-primary";
+    const auto auth_replica_directory = root / "auth-replica";
     std::filesystem::create_directories(primary_directory);
     std::filesystem::create_directories(replica_directory);
     std::filesystem::create_directories(empty_primary_directory);
     std::filesystem::create_directories(queue_test_directory);
     std::filesystem::create_directories(expiration_test_directory);
+    std::filesystem::create_directories(auth_primary_directory);
+    std::filesystem::create_directories(auth_replica_directory);
 
     {
         ChildServer primary = start_server(primary_port, primary_directory);
@@ -831,6 +928,16 @@ int main() {
         test_primary_disconnect(primary, replica_port);
         test_empty_snapshot(empty_primary_port, replica_port);
         test_queue_saturation(queue_test, queue_test_port);
+        check(setenv("MINIREDIS_PASSWORD", test_password.c_str(), 1) == 0,
+              "configure test password for child servers");
+        ChildServer auth_primary =
+            start_server(auth_primary_port, auth_primary_directory);
+        check(auth_primary.pid > 0, "start password-protected primary");
+        ChildServer auth_replica =
+            start_server(auth_replica_port, auth_replica_directory);
+        check(auth_replica.pid > 0, "start password-protected replica");
+        unsetenv("MINIREDIS_PASSWORD");
+        test_authentication(auth_primary_port, auth_replica_port);
     }
 
     std::filesystem::remove_all(root);

@@ -4,7 +4,8 @@ MiniRedis is an **educational Redis-inspired implementation** written in
 C++17. It is intended to demonstrate how a small TCP data server can be built
 from RESP parsing, concurrent client handling, in-memory storage, persistence,
 Pub/Sub, and primary–replica streaming. It is not production Redis and does
-not aim to provide Redis compatibility, security, or operational guarantees.
+not aim to provide Redis compatibility, production-grade security, or
+operational guarantees.
 
 ## Features and architecture
 
@@ -12,6 +13,9 @@ not aim to provide Redis compatibility, security, or operational guarantees.
   clients to a fixed-size worker pool with a bounded queue. The default is
   four workers and eight queued connections per worker. Configure the worker
   count with `--workers`, for example `./miniredis 6381 --workers 8`.
+- **Basic authentication:** optionally protects client commands and
+  primary–replica connections with a shared password configured through
+  `MINIREDIS_PASSWORD`.
 - **RESP protocol:** commands are sent as RESP arrays of bulk strings, and
   responses use RESP simple strings, errors, integers, bulk strings, and
   arrays. The server accepts RESP command frames, not Redis inline/Telnet
@@ -48,12 +52,14 @@ not aim to provide Redis compatibility, security, or operational guarantees.
   latency.
 
 The replication mechanism is deliberately simple: it does not resume writes
-missed after a disconnection, authenticate peers, or reconnect automatically
-after a primary disconnect. A snapshot is transferred as a sequence of RESP
-commands and committed on the replica only after the complete snapshot marker
-arrives; a failed transfer leaves the prior replica dataset and AOF intact.
-Pub/Sub is connection-local and is not persisted. The implementation omits
-many Redis commands, data types, protocol features, and production safeguards.
+missed after a disconnection or reconnect automatically after a primary
+disconnect. When authentication is enabled, the replica authenticates to its
+primary with the same configured password before registering. A snapshot is
+transferred as a sequence of RESP commands and committed on the replica only
+after the complete snapshot marker arrives; a failed transfer leaves the prior
+replica dataset and AOF intact. Pub/Sub is connection-local and is not
+persisted. The implementation omits many Redis commands, data types, protocol
+features, and production safeguards.
 
 ## Build
 
@@ -80,6 +86,35 @@ worker. For example:
 ./miniredis 6381 --workers 8
 ```
 
+## Authentication
+
+Set `MINIREDIS_PASSWORD` before starting the server to require a password:
+
+```sh
+export MINIREDIS_PASSWORD='replace-with-a-secret'
+./miniredis
+```
+
+With a password configured, only `AUTH password` and `PING` are allowed before
+authentication. Authentication is maintained independently for each client
+connection. `AUTH` compares the supplied password without an early exit on
+matching bytes, and its arguments are omitted from command logs. If
+`MINIREDIS_PASSWORD` is unset or empty, authentication is disabled and clients
+remain compatible without `AUTH`; sending `AUTH` in that mode returns an
+error.
+
+For replication, configure the same `MINIREDIS_PASSWORD` on both the primary
+and replica. The replica authenticates to the primary before issuing its
+replication handshake, and clients must authenticate separately to either
+server.
+
+This is basic access control, not production-grade security: connections are
+not encrypted, so `AUTH` and other traffic are plaintext on the network. The
+password is kept in process memory and environment-variable handling may
+expose it to local process inspection. There are no per-user accounts, ACLs,
+or credential rotation mechanisms; use a trusted network and do not treat
+this as a substitute for TLS or a production authentication system.
+
 Each worker processes one client connection at a time. When the bounded queue
 is full, the server returns `-ERR server busy` and closes the excess
 connection. SIGINT and SIGTERM stop accepting clients, shut down active and
@@ -92,6 +127,7 @@ Commands are case-insensitive. Keys and values are strings.
 
 | Command | Behavior |
 | --- | --- |
+| `AUTH password` | Authenticates this connection when a password is configured. |
 | `PING [message]` | Returns `PONG`, or the message as a bulk string. |
 | `SET key value` | Stores a value; returns `OK`. |
 | `GET key` | Returns the value or a null bulk string if absent. |
