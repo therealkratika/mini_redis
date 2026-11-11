@@ -120,6 +120,27 @@ bool AppendOnlyLog::append_batch(
     return true;
 }
 
+std::optional<std::uintmax_t> AppendOnlyLog::file_size_bytes() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    std::error_code error;
+    const std::filesystem::file_status status =
+        std::filesystem::status(path, error);
+    if (error == std::errc::no_such_file_or_directory) {
+        return 0;
+    }
+    if (error || !std::filesystem::exists(status)) {
+        return std::nullopt;
+    }
+    if (!std::filesystem::is_regular_file(status)) {
+        return std::nullopt;
+    }
+    const std::uintmax_t size = std::filesystem::file_size(path, error);
+    if (error) {
+        return std::nullopt;
+    }
+    return size;
+}
+
 bool AppendOnlyLog::rewrite(KeyValueStore& storage,
                             std::mutex& mutation_mutex) {
     std::lock_guard<std::mutex> mutation_lock(mutation_mutex);

@@ -23,6 +23,9 @@ operational guarantees.
 - **In-memory storage:** string keys and values are kept in a mutex-protected
   hash map. The command handler dispatches requests separately from the
   networking layer.
+- **Runtime information:** `INFO` returns uptime, client and command counts,
+  live key and expiration counts, replication state, AOF size, and an estimate
+  of key/value payload memory.
 - **TTL:** `EXPIRE key seconds` assigns a relative expiry; `TTL key` returns
   remaining whole seconds, `-1` for a key without an expiry, or `-2` for a
   missing/expired key. Expired entries are removed lazily when accessed and by
@@ -128,6 +131,7 @@ Commands are case-insensitive. Keys and values are strings.
 | Command | Behavior |
 | --- | --- |
 | `AUTH password` | Authenticates this connection when a password is configured. |
+| `INFO` | Returns server runtime metrics in a RESP bulk string. |
 | `PING [message]` | Returns `PONG`, or the message as a bulk string. |
 | `SET key value` | Stores a value; returns `OK`. |
 | `GET key` | Returns the value or a null bulk string if absent. |
@@ -146,6 +150,38 @@ Commands are case-insensitive. Keys and values are strings.
 `INCR` and `DECR` reject non-integer values and signed 64-bit overflow or
 underflow. They preserve an existing key expiration. `MGET` returns a null bulk
 string for each missing or expired key.
+
+## INFO metrics
+
+`INFO` returns a CRLF-delimited RESP bulk string with `# Server`, `# Keyspace`,
+`# Replication`, `# Persistence`, and `# Memory` sections:
+
+- `uptime_in_seconds`: elapsed monotonic time since the server began listening.
+- `connected_clients`: accepted client sockets currently tracked by the
+  server, including clients waiting in the bounded worker queue.
+- `total_commands_processed`: valid RESP commands passed to command handling;
+  includes `INFO`, `AUTH`, and `PING`, but excludes malformed protocol frames
+  and internal replication-stream records.
+- `total_keys`: currently live keys; expired entries are excluded even if
+  background cleanup has not removed them yet.
+- `expired_keys`: cumulative keys removed after reaching their expiry since
+  process startup, whether discovered by lazy access, background cleanup, AOF
+  replay, or snapshot cleanup.
+- `role`: `primary` or `replica` according to the server's current replication
+  mode. A replica that loses its primary returns to `primary` mode.
+- `replication_link_status`: `connected` when a replica has an active upstream
+  or a primary has at least one registered replica; otherwise `disconnected`.
+- `connected_replicas`: registered downstream replica connections (zero on a
+  replica).
+- `aof_size_bytes`: current append-only file size; zero if the file does not
+  exist. `INFO` returns an error if the file cannot be inspected.
+- `used_memory_estimate_bytes`: sum of live key and value byte lengths. This
+  estimate excludes hash-map, allocator, and other process memory overhead; it
+  is not resident-set size.
+
+Keyspace totals and payload memory are sampled by scanning the store when
+`INFO` is requested. Other counters are maintained as events occur, so normal
+commands do not trigger these scans.
 
 The CLI accepts one command per input line. For `PUBLISH`, the remainder of
 the line after the channel is treated as the message and may contain spaces.

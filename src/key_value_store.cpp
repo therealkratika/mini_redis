@@ -1,10 +1,15 @@
 #include "key_value_store.h"
 
+#include <limits>
 #include <utility>
 
 void KeyValueStore::set(const std::string& key, const std::string& value,
                         std::optional<std::chrono::milliseconds> ttl) {
     std::lock_guard<std::mutex> lock(mutex);
+    const auto existing = values.find(key);
+    if (existing != values.end()) {
+        expire_if_needed(existing);
+    }
     Entry entry{value, std::nullopt};
     if (ttl) {
         const auto now = Clock::now();
@@ -19,6 +24,10 @@ void KeyValueStore::set_many(
     const std::vector<std::pair<std::string, std::string>>& entries) {
     std::lock_guard<std::mutex> lock(mutex);
     for (const auto& entry : entries) {
+        const auto existing = values.find(entry.first);
+        if (existing != values.end()) {
+            expire_if_needed(existing);
+        }
         values[entry.first] = Entry{entry.second, std::nullopt};
     }
 }
@@ -37,6 +46,10 @@ void KeyValueStore::set_with_expiry(
                       std::chrono::duration_cast<Clock::duration>(remaining);
     }
     std::lock_guard<std::mutex> lock(mutex);
+    const auto existing = values.find(key);
+    if (existing != values.end()) {
+        expire_if_needed(existing);
+    }
     values[key] = std::move(entry);
 }
 
@@ -127,6 +140,40 @@ std::vector<std::string> KeyValueStore::expired_keys() {
     return keys;
 }
 
+KeyValueStoreStats KeyValueStore::statistics() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto now = Clock::now();
+    KeyValueStoreStats result;
+    for (const auto& entry : values) {
+        if (entry.second.expires_at && now >= *entry.second.expires_at) {
+            continue;
+        }
+        ++result.total_keys;
+        const std::uint64_t key_size =
+            static_cast<std::uint64_t>(entry.first.size());
+        const std::uint64_t value_size =
+            static_cast<std::uint64_t>(entry.second.value.size());
+        const std::uint64_t maximum =
+            std::numeric_limits<std::uint64_t>::max();
+        if (key_size > maximum - result.memory_usage_estimate_bytes) {
+            result.memory_usage_estimate_bytes = maximum;
+        } else {
+            result.memory_usage_estimate_bytes += key_size;
+            if (value_size >
+                maximum - result.memory_usage_estimate_bytes) {
+                result.memory_usage_estimate_bytes = maximum;
+            } else {
+                result.memory_usage_estimate_bytes += value_size;
+            }
+        }
+    }
+    return result;
+}
+
+std::uint64_t KeyValueStore::expired_key_count() const {
+    return expired_key_count_.load(std::memory_order_relaxed);
+}
+
 bool KeyValueStore::remove_if_expired(const std::string& key) {
     std::lock_guard<std::mutex> lock(mutex);
     const auto entry = values.find(key);
@@ -145,6 +192,7 @@ bool KeyValueStore::expire_at(
     const auto remaining = expires_at - std::chrono::system_clock::now();
     if (remaining <= std::chrono::system_clock::duration::zero()) {
         values.erase(entry);
+        expired_key_count_.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
 
@@ -163,6 +211,7 @@ std::vector<KeyValueSnapshotEntry> KeyValueStore::snapshot() {
     for (auto entry = values.begin(); entry != values.end();) {
         if (entry->second.expires_at &&
             steady_now >= *entry->second.expires_at) {
+            expired_key_count_.fetch_add(1, std::memory_order_relaxed);
             entry = values.erase(entry);
             continue;
         }
@@ -190,6 +239,7 @@ void KeyValueStore::replace(
     const auto system_now = std::chrono::system_clock::now();
     std::unordered_map<std::string, Entry> replacement;
     replacement.reserve(entries.size());
+    std::uint64_t expired_entries = 0;
     const auto maximum_expiration_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::time_point::max().time_since_epoch())
@@ -215,6 +265,7 @@ void KeyValueStore::replace(
                         std::chrono::milliseconds(expiration_ms)));
             const auto remaining = expires_at - system_now;
             if (remaining <= std::chrono::system_clock::duration::zero()) {
+                ++expired_entries;
                 continue;
             }
             entry.expires_at =
@@ -226,6 +277,8 @@ void KeyValueStore::replace(
 
     std::lock_guard<std::mutex> lock(mutex);
     values.swap(replacement);
+    expired_key_count_.fetch_add(expired_entries,
+                                 std::memory_order_relaxed);
 }
 
 bool KeyValueStore::expire_if_needed(
@@ -235,6 +288,7 @@ bool KeyValueStore::expire_if_needed(
         return false;
     }
     values.erase(entry);
+    expired_key_count_.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 

@@ -2,6 +2,7 @@
 #define KEY_VALUE_STORE_H
 
 #include <chrono>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -14,6 +15,11 @@ struct KeyValueSnapshotEntry {
     std::string key;
     std::string value;
     std::optional<std::int64_t> expires_at_ms;
+};
+
+struct KeyValueStoreStats {
+    std::size_t total_keys = 0;
+    std::uint64_t memory_usage_estimate_bytes = 0;
 };
 
 class KeyValueStore {
@@ -33,6 +39,8 @@ public:
     bool exists(const std::string& key);
     std::int64_t ttl_seconds(const std::string& key);
     std::vector<std::string> expired_keys();
+    KeyValueStoreStats statistics() const;
+    std::uint64_t expired_key_count() const;
     bool remove_if_expired(const std::string& key);
     bool expire_at(const std::string& key,
                    std::chrono::system_clock::time_point expires_at);
@@ -52,7 +60,8 @@ private:
         std::unordered_map<std::string, Entry>::iterator entry);
 
     std::unordered_map<std::string, Entry> values;
-    std::mutex mutex;
+    mutable std::mutex mutex;
+    std::atomic<std::uint64_t> expired_key_count_{0};
 };
 
 #endif

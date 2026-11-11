@@ -64,16 +64,22 @@ CommandHandler::CommandHandler(KeyValueStore& storage,
                                std::mutex& mutation_mutex, PubSub& pub_sub,
                                Replication& replication,
                                std::shared_ptr<ClientConnection> client,
-                               std::string password)
+                               std::string password,
+                               std::shared_ptr<RuntimeStats> runtime_stats)
     : storage(storage), persistence(persistence),
       mutation_mutex(mutation_mutex), pub_sub(pub_sub),
       replication(replication), client(std::move(client)),
-      password(std::move(password)), authenticated(this->password.empty()) {}
+      password(std::move(password)), authenticated(this->password.empty()),
+      runtime_stats(std::move(runtime_stats)) {}
 
 std::string CommandHandler::handle(
     const std::vector<std::string>& arguments) {
     if (arguments.empty()) {
         return "-ERR empty command\r\n";
+    }
+    if (runtime_stats) {
+        runtime_stats->total_commands_processed.fetch_add(
+            1, std::memory_order_relaxed);
     }
 
     if (replication.is_replica_connection(client)) {
@@ -141,6 +147,13 @@ std::string CommandHandler::handle(
             return bulk_string(arguments[1]);
         }
         return wrong_argument_count(arguments[0]);
+    }
+
+    if (command == "INFO") {
+        if (arguments.size() != 1) {
+            return wrong_argument_count(arguments[0]);
+        }
+        return info();
     }
 
     if (command == "SUBSCRIBE") {
@@ -351,4 +364,48 @@ std::string CommandHandler::handle(
     }
 
     return "-ERR unknown command\r\n";
+}
+
+std::string CommandHandler::info() const {
+    if (!runtime_stats) {
+        return "-ERR runtime statistics unavailable\r\n";
+    }
+
+    const std::optional<std::uintmax_t> aof_size =
+        persistence.file_size_bytes();
+    if (!aof_size) {
+        return "-ERR unable to inspect append-only log size\r\n";
+    }
+
+    const KeyValueStoreStats storage_stats = storage.statistics();
+    const bool is_replica = replication.is_replica();
+    const std::size_t replicas = replication.connected_replica_count();
+    const bool replication_connected = is_replica || replicas > 0;
+    const auto uptime = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now() - runtime_stats->started_at).count();
+
+    std::string body = "# Server\r\n";
+    body += "uptime_in_seconds:" + std::to_string(uptime) + "\r\n";
+    body += "connected_clients:" +
+        std::to_string(runtime_stats->connected_clients.load(
+            std::memory_order_relaxed)) + "\r\n";
+    body += "total_commands_processed:" +
+        std::to_string(runtime_stats->total_commands_processed.load(
+            std::memory_order_relaxed)) + "\r\n";
+    body += "# Keyspace\r\n";
+    body += "total_keys:" + std::to_string(storage_stats.total_keys) + "\r\n";
+    body += "expired_keys:" +
+        std::to_string(storage.expired_key_count()) + "\r\n";
+    body += "# Replication\r\n";
+    body += std::string("role:") + (is_replica ? "replica" : "primary") +
+        "\r\n";
+    body += std::string("replication_link_status:") +
+        (replication_connected ? "connected" : "disconnected") + "\r\n";
+    body += "connected_replicas:" + std::to_string(replicas) + "\r\n";
+    body += "# Persistence\r\n";
+    body += "aof_size_bytes:" + std::to_string(*aof_size) + "\r\n";
+    body += "# Memory\r\n";
+    body += "used_memory_estimate_bytes:" +
+        std::to_string(storage_stats.memory_usage_estimate_bytes) + "\r\n";
+    return bulk_string(body);
 }

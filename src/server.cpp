@@ -210,11 +210,13 @@ void handle_client(const std::shared_ptr<ClientConnection>& client,
                    const std::shared_ptr<std::mutex>& mutation_mutex,
                    const std::shared_ptr<PubSub>& pub_sub,
                    const std::shared_ptr<Replication>& replication,
-                   const std::string& password) {
+                   const std::string& password,
+                   const std::shared_ptr<RuntimeStats>& runtime_stats) {
     char buffer[1024];
     std::string pending;
     CommandHandler command_handler(*storage, *persistence, *mutation_mutex,
-                                   *pub_sub, *replication, client, password);
+                                   *pub_sub, *replication, client, password,
+                                   runtime_stats);
     while (true) {
         const ssize_t received =
             recv(client->socket_fd(), buffer, sizeof(buffer), 0);
@@ -301,6 +303,7 @@ Server::Server(int port, std::size_t worker_count,
                                 : worker_count * 8)
                          : queue_capacity),
       password(configured_password()),
+      runtime_stats(std::make_shared<RuntimeStats>()),
       storage(std::make_shared<KeyValueStore>()),
       persistence(std::make_shared<AppendOnlyLog>()),
       mutation_mutex(std::make_shared<std::mutex>()),
@@ -312,7 +315,7 @@ void Server::process_client(
     const std::shared_ptr<ClientConnection>& client) {
     try {
         handle_client(client, storage, persistence, mutation_mutex, pub_sub,
-                      replication, password);
+                      replication, password, runtime_stats);
     } catch (const std::exception& error) {
         std::cerr << "Client task failed: " << error.what() << std::endl;
     } catch (...) {
@@ -328,7 +331,10 @@ void Server::process_client(
 void Server::remove_client(
     const std::shared_ptr<ClientConnection>& client) {
     std::lock_guard<std::mutex> lock(clients_mutex);
-    clients.erase(client.get());
+    if (clients.erase(client.get()) != 0) {
+        runtime_stats->connected_clients.fetch_sub(
+            1, std::memory_order_relaxed);
+    }
 }
 
 bool Server::start() {
@@ -389,6 +395,7 @@ bool Server::start() {
         return false;
     }
 
+    runtime_stats->started_at = std::chrono::steady_clock::now();
     std::cout << "MiniRedis listening on port " << port << std::endl;
     bool success = true;
 
@@ -441,7 +448,10 @@ bool Server::start() {
             }
             {
                 std::lock_guard<std::mutex> lock(clients_mutex);
-                clients.emplace(client.get(), client);
+                if (clients.emplace(client.get(), client).second) {
+                    runtime_stats->connected_clients.fetch_add(
+                        1, std::memory_order_relaxed);
+                }
             }
             if (!client->send("Hello from MiniRedis!\r\n")) {
                 client->close();

@@ -294,6 +294,19 @@ std::string command(int fd, const std::vector<std::string>& arguments) {
     return read_frame(fd, response) ? response : std::string{};
 }
 
+std::string info_value(const std::string& response, const std::string& field) {
+    const std::string marker = field + ":";
+    const std::size_t start = response.find(marker);
+    if (start == std::string::npos) {
+        return {};
+    }
+    const std::size_t value_start = start + marker.size();
+    const std::size_t end = response.find("\r\n", value_start);
+    return end == std::string::npos
+        ? std::string{}
+        : response.substr(value_start, end - value_start);
+}
+
 bool aof_contains_del(const std::filesystem::path& path,
                       const std::string& key) {
     std::ifstream input(path, std::ios::binary);
@@ -353,6 +366,35 @@ void test_tcp_commands(int port) {
           "TCP SET response");
     check(command(client, {"GET", "name"}) == "$7\r\nKratika\r\n",
           "TCP GET response");
+    const int additional_client = connect_client(port);
+    check(additional_client != -1, "connect an additional INFO client");
+    const std::string first_info = command(client, {"INFO"});
+    const std::string second_info = command(client, {"INFO"});
+    const std::string first_command_count =
+        info_value(first_info, "total_commands_processed");
+    const std::string second_command_count =
+        info_value(second_info, "total_commands_processed");
+    const std::string aof_size = info_value(first_info, "aof_size_bytes");
+    check(first_info.find("$") == 0 &&
+              info_value(first_info, "uptime_in_seconds") != "" &&
+              info_value(first_info, "connected_clients") == "2" &&
+              info_value(first_info, "total_keys") == "1" &&
+              info_value(first_info, "expired_keys") == "0" &&
+              info_value(first_info, "role") == "primary" &&
+              info_value(first_info, "replication_link_status") ==
+                  "disconnected" &&
+              info_value(first_info, "connected_replicas") == "0" &&
+              !aof_size.empty() && std::stoull(aof_size) > 0 &&
+              info_value(first_info, "used_memory_estimate_bytes") == "11",
+          "INFO reports measured server, keyspace, replication, AOF and memory metrics");
+    check(!first_command_count.empty() && !second_command_count.empty() &&
+              std::stoull(second_command_count) ==
+                  std::stoull(first_command_count) + 1,
+          "INFO command counter includes each processed INFO request");
+    close(additional_client);
+    check(command(client, {"INFO", "extra"}) ==
+              "-ERR wrong number of arguments for 'info' command\r\n",
+          "INFO validates argument count");
     check(command(client, {"MSET", "multi-a", "one", "multi-b", "two"}) ==
               "+OK\r\n",
           "TCP MSET response");
@@ -716,6 +758,18 @@ void test_replication(int primary_port, int replica_port,
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     check(replicated, "replica receives primary SET");
+    const std::string primary_info = command(primary, {"INFO"});
+    const std::string replica_info = command(replica_reader, {"INFO"});
+    check(info_value(primary_info, "role") == "primary" &&
+              info_value(primary_info, "replication_link_status") ==
+                  "connected" &&
+              std::stoull(
+                  info_value(primary_info, "connected_replicas")) >= 1,
+          "primary INFO reports connected replica links");
+    check(info_value(replica_info, "role") == "replica" &&
+              info_value(replica_info, "replication_link_status") ==
+                  "connected",
+          "replica INFO reports its active upstream connection");
     bool string_commands_replicated = false;
     for (int attempt = 0; attempt < 50; ++attempt) {
         const std::string values = command(

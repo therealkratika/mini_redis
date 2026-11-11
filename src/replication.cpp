@@ -372,6 +372,11 @@ bool Replication::is_replica() const {
     return replica_mode.load();
 }
 
+std::size_t Replication::connected_replica_count() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return replicas.size();
+}
+
 bool Replication::apply_replicated(
     const std::vector<std::string>& arguments) {
     if (arguments.empty()) {

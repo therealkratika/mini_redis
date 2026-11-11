@@ -17,7 +17,7 @@ all: $(TARGET) $(CLI_TARGET) $(BENCHMARK_TARGET)
 
 $(TARGET): src/main.cpp $(CORE_SRC) src/server.h src/resp_parser.h src/command_handler.h \
 	src/key_value_store.h src/append_only_log.h src/client_connection.h \
-	src/pub_sub.h src/replication.h src/thread_pool.h
+	src/pub_sub.h src/replication.h src/thread_pool.h src/runtime_stats.h
 	$(CXX) $(CXXFLAGS) src/main.cpp $(CORE_SRC) -o $(TARGET)
 
 $(CLI_TARGET): src/cli_main.cpp
@@ -27,11 +27,11 @@ $(BENCHMARK_TARGET): src/benchmark.cpp
 	$(CXX) $(CXXFLAGS) src/benchmark.cpp -o $(BENCHMARK_TARGET)
 
 unit_tests: tests/unit_tests.cpp $(UNIT_SRC) src/thread_pool.h \
-	src/client_connection.h
+	src/client_connection.h src/runtime_stats.h
 	$(CXX) $(CXXFLAGS) -Isrc tests/unit_tests.cpp $(UNIT_SRC) -o unit_tests
 
 network_tests: tests/network_tests.cpp $(CORE_SRC) src/server.h \
-	src/client_connection.h src/thread_pool.h
+	src/client_connection.h src/thread_pool.h src/runtime_stats.h
 	$(CXX) $(CXXFLAGS) -Isrc tests/network_tests.cpp $(CORE_SRC) -o network_tests
 
 test: unit_tests

@@ -31,6 +31,7 @@ public:
     bool become_replica(const std::string& host, const std::string& port,
                         std::string& error);
     bool is_replica() const;
+    std::size_t connected_replica_count() const;
     bool apply_replicated(const std::vector<std::string>& arguments);
 
 private:

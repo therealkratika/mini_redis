@@ -76,11 +76,96 @@ void test_storage() {
     check(!storage.get("expires"), "expired key is removed on access");
     check(storage.ttl_seconds("expires") == -2,
           "expired key has TTL -2");
+    check(storage.expired_key_count() == 1,
+          "expired-key counter increments only when a key is removed");
     storage.set("clear-one", "1");
     storage.set("clear-two", "2");
     storage.clear();
     check(!storage.exists("clear-one") && !storage.exists("clear-two"),
           "clear removes all keys");
+}
+
+void test_info_metrics() {
+    using namespace std::chrono_literals;
+    const std::string path =
+        "/tmp/miniredis-info-aof-" + std::to_string(getpid());
+    unlink(path.c_str());
+
+    KeyValueStore storage;
+    AppendOnlyLog log(path);
+    storage.set("live", "value");
+    storage.set("expired", "x", 5ms);
+    std::this_thread::sleep_for(15ms);
+    check(!storage.get("expired") && storage.expired_key_count() == 1,
+          "INFO source counts expired keys exactly once");
+    check(log.append({"SET", "live", "value"}),
+          "write AOF record for INFO metrics");
+    const auto aof_size = log.file_size_bytes();
+    check(aof_size.has_value() && *aof_size > 0,
+          "AOF reports its measured file size");
+
+    auto shared_storage = std::make_shared<KeyValueStore>();
+    auto shared_log = std::make_shared<AppendOnlyLog>(path);
+    auto mutation_mutex = std::make_shared<std::mutex>();
+    auto replication = std::make_shared<Replication>(
+        shared_storage, shared_log, mutation_mutex);
+    PubSub pub_sub;
+    int sockets[2];
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0,
+          "create INFO command socket pair");
+    auto client = std::make_shared<ClientConnection>(sockets[0]);
+    auto runtime_stats = std::make_shared<RuntimeStats>();
+    runtime_stats->started_at =
+        std::chrono::steady_clock::now() - 30s;
+    runtime_stats->connected_clients.store(4, std::memory_order_relaxed);
+
+    CommandHandler handler(storage, log, *mutation_mutex, pub_sub,
+                           *replication, client, {}, runtime_stats);
+    std::atomic<bool> pings_succeeded{true};
+    std::vector<std::thread> workers;
+    for (int worker = 0; worker < 4; ++worker) {
+        workers.emplace_back([&] {
+            for (int request = 0; request < 25; ++request) {
+                if (handler.handle({"PING"}) != "+PONG\r\n") {
+                    pings_succeeded.store(false, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    check(pings_succeeded.load(std::memory_order_relaxed) &&
+              runtime_stats->total_commands_processed.load(
+                  std::memory_order_relaxed) == 100,
+          "command counter remains accurate with concurrent requests");
+
+    const std::string body =
+        "# Server\r\n"
+        "uptime_in_seconds:30\r\n"
+        "connected_clients:4\r\n"
+        "total_commands_processed:101\r\n"
+        "# Keyspace\r\n"
+        "total_keys:1\r\n"
+        "expired_keys:1\r\n"
+        "# Replication\r\n"
+        "role:primary\r\n"
+        "replication_link_status:disconnected\r\n"
+        "connected_replicas:0\r\n"
+        "# Persistence\r\n"
+        "aof_size_bytes:" + std::to_string(*aof_size) + "\r\n"
+        "# Memory\r\n"
+        "used_memory_estimate_bytes:9\r\n";
+    check(handler.handle({"INFO"}) ==
+              "$" + std::to_string(body.size()) + "\r\n" + body + "\r\n",
+          "INFO returns the consistent RESP metrics format");
+    check(handler.handle({"INFO", "server"}) ==
+              "-ERR wrong number of arguments for 'info' command\r\n",
+          "INFO validates argument count");
+
+    client->close();
+    close(sockets[1]);
+    unlink(path.c_str());
 }
 
 void test_resp_parser() {
@@ -710,6 +795,7 @@ void test_thread_pool_queue() {
 int main() {
     test_resp_parser();
     test_storage();
+    test_info_metrics();
     test_commands_and_persistence();
     test_pub_sub();
     test_replication_apply();

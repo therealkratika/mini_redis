@@ -1,7 +1,9 @@
 #ifndef APPEND_ONLY_LOG_H
 #define APPEND_ONLY_LOG_H
 
+#include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -15,6 +17,7 @@ public:
     bool append(const std::vector<std::string>& arguments);
     bool append_batch(
         const std::vector<std::vector<std::string>>& commands);
+    std::optional<std::uintmax_t> file_size_bytes() const;
     bool rewrite(KeyValueStore& storage, std::mutex& mutation_mutex);
     bool replace_snapshot(
         const std::vector<KeyValueSnapshotEntry>& entries);
@@ -22,7 +25,7 @@ public:
 
 private:
     std::string path;
-    std::mutex mutex;
+    mutable std::mutex mutex;
 };
 
 #endif
