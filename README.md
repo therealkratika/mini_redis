@@ -1,5 +1,7 @@
 # MiniRedis
 
+[![CI](https://github.com/therealkratika/mini_redis/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/therealkratika/mini_redis/actions/workflows/ci.yml)
+
 MiniRedis is an **educational Redis-inspired implementation** written in
 C++17. It is intended to demonstrate how a small TCP data server can be built
 from RESP parsing, concurrent client handling, in-memory storage, persistence,

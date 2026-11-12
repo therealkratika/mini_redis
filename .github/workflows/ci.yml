@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build and test
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install C++ build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential
+      - name: Build
+        run: make all
+      - name: Run unit tests
+        run: make test
+      - name: Run network integration tests
+        run: make test-network
+
+  address-sanitizer:
+    name: AddressSanitizer tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install C++ build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential
+      - name: Build and run tests with AddressSanitizer
+        run: make CXXFLAGS="-std=c++17 -Wall -Wextra -pthread -fsanitize=address -fno-omit-frame-pointer" all test test-network
