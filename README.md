@@ -56,17 +56,49 @@ operational guarantees.
   `miniredis-benchmark` measures SET/GET throughput and average request
   latency.
 
-The replication mechanism is deliberately simple: it does not resume writes
-missed after a disconnection or reconnect automatically after a primary
-disconnect. When authentication is enabled, the replica authenticates to its
-primary with the same configured password before registering. A snapshot is
-transferred as a sequence of RESP commands and committed on the replica only
-after the complete snapshot marker arrives; a failed transfer leaves the prior
-replica dataset and AOF intact. Pub/Sub is connection-local and is not
-persisted. The implementation omits many Redis commands, data types, protocol
-features, and production safeguards.
+## Architecture and request lifecycle
 
-## Build
+```mermaid
+flowchart LR
+    Clients["Clients"] <-->|TCP| Server["Server: accept loop and bounded worker pool"]
+    Server -->|request bytes| Parser["Incremental RESP parser"]
+    Parser -->|parsed command| Handler["Command handler"]
+    Handler -->|RESP response| Server
+    Handler <-->|read and mutate| Store["In-memory key-value store"]
+    Handler -->|append before mutation| AOF["Append-only file"]
+    AOF -->|replay on startup| Store
+    Store -->|live state for rewrite| AOF
+    Handler <-->|publish and subscribe| PubSub["Pub/Sub"]
+    PubSub -->|message frames| Clients
+    Handler -->|register and forward mutations| PrimaryRep["Primary replication"]
+    PrimaryRep -->|snapshot, then mutation stream| ReplicaRep["Replica replication"]
+    ReplicaRep -->|persist and apply| ReplicaAOF["Replica AOF"]
+    ReplicaRep -->|install snapshot and apply| ReplicaStore["Replica key-value store"]
+    Expirer["Background expiration worker"] --> Store
+    Expirer -->|persist and forward expired-key deletions| AOF
+    Expirer -->|replicate deletions| PrimaryRep
+```
+
+For each client connection, the accept loop sends the initial greeting and
+places the socket in the bounded worker queue. A worker handles that
+connection, incrementally parses RESP arrays (including partial and pipelined
+frames), checks the connection's authentication state, and dispatches parsed
+commands. Replies are encoded as RESP and sent on the same connection. A
+worker remains occupied for the lifetime of its client connection, including
+while that client is idle; this is a fixed worker pool, not an event-driven
+connection model.
+
+Mutations are serialized. The command handler records a successful mutation
+in the AOF before changing the in-memory keyspace, then forwards it to
+registered replicas. `EXPIRE` uses an absolute deadline in persistence and
+replication. The background expiration worker checks periodically and handles
+expired-key deletion through the same persistence and replication path.
+
+The server accepts at most 1,024 arguments and 64 MiB per command. If the
+bounded pending-client queue is full, it sends `-ERR server busy` when possible
+and closes the excess connection.
+
+## Build and run
 
 Requirements: a C++17 compiler, GNU Make, and POSIX sockets (Linux or macOS).
 
@@ -82,10 +114,22 @@ This builds the server, CLI, and benchmark:
 ./miniredis-benchmark
 ```
 
-The server listens on `0.0.0.0:6380`. An optional port argument selects a
-different listening port. `--workers COUNT` configures 1 to 256 client workers;
-the default is 4. The pending-client queue is bounded to eight tasks per
-worker. For example:
+In one terminal, start the server:
+
+```sh
+./miniredis 6380
+```
+
+In another terminal, connect using the bundled CLI:
+
+```sh
+./miniredis-cli
+```
+
+The server listens on `0.0.0.0:6380` by default. An optional port argument
+selects a different listening port. `--workers COUNT` configures 1 to 256
+client workers; the default is 4. The pending-client queue is bounded to eight
+tasks per worker. For example:
 
 ```sh
 ./miniredis 6381 --workers 8
@@ -229,6 +273,12 @@ directory. Keep that file to recover the in-memory key space after restart.
 When using Docker Compose, the working directory is `/data`, backed by the
 `miniredis-data` named volume.
 
+At startup MiniRedis replays RESP `SET`, `DEL`, and `EXPIREAT` records from the
+AOF to rebuild storage. Expiration timestamps are absolute, so downtime counts
+toward a key's TTL. Expired entries found during replay are not restored as
+live keys. Successful mutations are appended before the corresponding
+in-memory mutation.
+
 Trigger compaction from the CLI or any RESP client with `REWRITEAOF`:
 
 ```text
@@ -239,26 +289,49 @@ The rewrite is synchronous and briefly serializes mutations while it snapshots
 the live keyspace. MiniRedis writes a replacement file beside the current AOF
 and renames it into place; failed writes or replacements leave the prior AOF
 intact. The rewritten file uses the same RESP `SET` and `EXPIREAT` records, so
-existing AOF replay remains compatible.
+existing AOF replay remains compatible. The rewrite flushes the temporary
+file and uses atomic rename where supported, but does not call `fsync`; it does
+not guarantee survival of sudden power loss or storage-device failure.
 
 ## Primary–replica example
 
-Start two servers in separate terminals:
+The bundled CLI always connects to `localhost:6380`. Start the primary on
+6381 and the replica on 6380, each in a different working directory so their
+AOF files remain independent. Run each command in a separate terminal from
+the repository root:
 
 ```sh
-./miniredis 6380
-./miniredis 6381
+mkdir -p primary-data
+(cd primary-data && ../miniredis 6381)
 ```
 
-Connect the replica to the primary using the CLI (which defaults to port
-6380), or send the RESP command directly to port 6381:
+```sh
+mkdir -p replica-data
+(cd replica-data && ../miniredis 6380)
+```
+
+In another terminal, connect the replica to the primary:
 
 ```text
-REPLICAOF 127.0.0.1 6380
+./miniredis-cli
+mini-redis> REPLICAOF 127.0.0.1 6381
 ```
 
-To control primary and replica state independently, run each server with a
-different working directory so each uses its own AOF file.
+If authentication is enabled, set the same `MINIREDIS_PASSWORD` on both
+servers and authenticate the CLI connection to the replica before sending
+`REPLICAOF`.
+
+The replica authenticates upstream first when configured, then starts the
+replication handshake. The primary serializes mutations while it sends
+`SYNCBEGIN`, the current live keyspace as RESP `SET` records (and `EXPIREAT`
+records for keys with TTL), and `SYNCEND`. It registers the replica before
+allowing later writes to proceed, so those writes follow the snapshot in the
+stream. Empty datasets still have begin/end markers. The replica stages the
+incoming snapshot and installs it in storage and its AOF only after receiving
+the complete end marker; failed transfers leave its previous dataset intact.
+After synchronization, streamed mutations are persisted and applied as they
+arrive. This is MiniRedis's own handshake carried in RESP frames, not Redis's
+replication protocol. A large snapshot can temporarily block primary writes.
 
 ## CLI and benchmark
 
@@ -301,6 +374,29 @@ covers socket send and response reading/validation; the phase throughput
 interval includes client coordination and completion. Results still depend on
 machine load, network conditions, and server state.
 
+### Measured sample
+
+The following measurements were obtained by running the benchmark against a
+local MiniRedis server with its default four workers, over loopback. Each
+configuration used 4,000 measured requests per operation and 100 warm-up
+requests per operation; every phase completed with 4,000 successes, zero
+failures, and zero unattempted requests.
+
+| Clients | Value bytes | Operation | Requests/s | Average µs | p50 µs | p95 µs | p99 µs |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 32 | SET | 16,793.32 | 58.06 | 55.42 | 78.00 | 93.96 |
+| 1 | 32 | GET | 39,743.14 | 23.85 | 24.29 | 29.46 | 32.58 |
+| 4 | 32 | SET | 24,606.90 | 160.88 | 154.92 | 212.50 | 289.96 |
+| 4 | 32 | GET | 116,312.74 | 32.99 | 31.71 | 47.25 | 55.96 |
+| 4 | 4,096 | SET | 8,216.61 | 484.72 | 248.54 | 1,920.08 | 3,942.92 |
+| 4 | 4,096 | GET | 111,910.68 | 34.33 | 32.92 | 49.62 | 61.08 |
+
+This is one local run per configuration, not a performance guarantee. It was
+measured on 2026-12-09 on an Apple arm64 Mac (Darwin 25.6.0; Apple clang
+21.0.0; 14 CPUs reported by the host). The server used the default four-worker
+configuration. Comparisons should be repeated on the target hardware under
+controlled load.
+
 ## Tests
 
 Unit tests cover storage, command behavior, TTL, persistence recovery and
@@ -318,10 +414,26 @@ make test-network
 
 ## Docker local development
 
-Build and start MiniRedis, publishing port `6380` and persisting the AOF in a
-named volume:
+Build and run the image directly, publishing port `6380` and persisting the
+AOF in a named volume:
 
 ```sh
+docker build -t miniredis .
+docker run --rm --name miniredis -p 6380:6380 \
+  -v miniredis-data:/data miniredis
+```
+
+Or use Compose, which builds the image and configures the same port and volume:
+
+```sh
+docker compose up --build
+```
+
+Optionally set a password before starting Compose; the service passes this
+environment variable to the server:
+
+```sh
+export MINIREDIS_PASSWORD='replace-with-a-secret'
 docker compose up --build
 ```
 
@@ -335,6 +447,61 @@ To stop and remove the named data volume as well:
 docker compose down --volumes
 ```
 
-The Dockerfile uses Alpine build and runtime stages. The image contains only
-the compiled server, keeping the runtime small; the CLI and tests remain host
-development tools.
+The Dockerfile uses Alpine build and runtime stages. The runtime image contains
+the server executable and its C++ runtime dependency; the CLI and tests remain
+host development tools. The container runs as root and listens on all
+interfaces inside the container; do not expose it to untrusted networks.
+
+## Project layout
+
+```text
+.
+├── .github/workflows/ci.yml  # Build, tests, and AddressSanitizer CI
+├── .dockerignore             # Docker build-context exclusions
+├── .gitignore                # Local build and runtime artifacts
+├── Dockerfile                # Multi-stage server image
+├── compose.yaml              # Local server and persistent named volume
+├── Makefile                  # Build, unit, and network-test targets
+├── README.md
+├── src/
+│   ├── append_only_log.*     # AOF append, replay, and rewrite
+│   ├── benchmark.cpp         # SET/GET benchmark executable
+│   ├── cli_main.cpp          # Interactive local CLI
+│   ├── client_connection.*  # Client socket framing and responses
+│   ├── command_handler.*     # Commands, auth, metrics, persistence hooks
+│   ├── key_value_store.*     # Key/value data and expiry state
+│   ├── main.cpp              # Server entry point
+│   ├── pub_sub.*             # In-memory channel subscriptions
+│   ├── replication.*         # Snapshot handshake and mutation streaming
+│   ├── resp_parser.*         # Incremental RESP parser
+│   ├── runtime_stats.h       # Thread-safe runtime counters
+│   ├── server.*              # Listener and background expiration worker
+│   └── thread_pool.*         # Bounded client worker pool
+├── tests/
+│   ├── network_tests.cpp     # TCP and multi-process integration tests
+│   └── unit_tests.cpp        # Component and command tests
+└── miniredis                 # Server executable built by make
+```
+
+## Known limitations and security considerations
+
+- MiniRedis is a small Redis-inspired project, not a Redis-compatible server.
+  It implements only the commands listed above and a limited RESP command
+  parser; the interactive CLI splits most arguments on whitespace and does not
+  implement general quoting or escaping.
+- An idle client occupies one worker. The queue is bounded, so excess
+  connections are rejected when it is full. There is no event-driven I/O.
+- Replication does not automatically reconnect after a primary disconnect,
+  resume from an offset, or recover mutations missed while disconnected.
+  There is no failover or leader election.
+- AOF rewrite uses a temporary file and atomic rename where supported, but
+  does not `fsync` the file or containing directory. Persistence should not
+  be treated as power-loss-safe.
+- Authentication is an optional shared password over plaintext TCP. There is
+  no TLS, per-user ACL, credential rotation, or protection against local
+  process inspection. The Docker image runs as root by default.
+- Pub/Sub messages and subscriptions are in memory and are not persisted or
+  replicated.
+- Runtime memory usage is an estimate of live key/value payload bytes, not
+  total process memory. Benchmark measurements are machine- and workload-
+  dependent and should not be generalized beyond their recorded environment.

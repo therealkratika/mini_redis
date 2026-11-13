@@ -8,6 +8,8 @@ RUN make miniredis
 
 FROM alpine:3.21
 
+RUN apk add --no-cache libstdc++
+
 WORKDIR /data
 COPY --from=build /build/miniredis /usr/local/bin/miniredis
 

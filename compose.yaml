@@ -4,6 +4,8 @@ services:
       context: .
     ports:
       - "6380:6380"
+    environment:
+      MINIREDIS_PASSWORD: ${MINIREDIS_PASSWORD:-}
     volumes:
       - miniredis-data:/data
     restart: unless-stopped
