@@ -484,6 +484,7 @@ bool Server::start() {
         }
     }
     expiration_worker.stop();
+    replication->stop();
     workers->shutdown();
 
     return success;

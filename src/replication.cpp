@@ -9,8 +9,10 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <fcntl.h>
 #include <iostream>
 #include <netdb.h>
+#include <poll.h>
 #include <system_error>
 #include <sys/socket.h>
 #include <thread>
@@ -151,17 +153,7 @@ Replication::Replication(std::shared_ptr<KeyValueStore> storage,
       password(std::move(password)) {}
 
 Replication::~Replication() {
-    std::lock_guard<std::mutex> lock(replica_setup_mutex);
-    replica_mode.store(false);
-    if (upstream_connection) {
-        upstream_connection->shutdown();
-    }
-    if (replication_thread.joinable()) {
-        replication_thread.join();
-    }
-    if (upstream_connection) {
-        upstream_connection->close();
-    }
+    stop();
 }
 
 bool Replication::register_replica(
@@ -243,138 +235,483 @@ bool Replication::become_replica(const std::string& host,
                                 const std::string& port,
                                 std::string& error) {
     std::lock_guard<std::mutex> setup_lock(replica_setup_mutex);
+    if (stopping.load()) {
+        error = "replication is stopping";
+        return false;
+    }
     if (replica_mode.load()) {
-        error = "already connected to a primary";
+        error = "already configured to follow a primary";
         return false;
     }
     if (replication_thread.joinable()) {
         replication_thread.join();
     }
-    if (upstream_connection) {
-        upstream_connection->close();
-        upstream_connection.reset();
+    {
+        std::lock_guard<std::mutex> state_lock(state_mutex);
+        primary_host = host;
+        primary_port = port;
+        initial_attempt_complete = false;
+        initial_attempt_succeeded = false;
+        initial_attempt_error.clear();
     }
-
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    addrinfo* addresses = nullptr;
-    const int lookup = getaddrinfo(host.c_str(), port.c_str(), &hints,
-                                   &addresses);
-    if (lookup != 0) {
-        error = std::string("cannot resolve primary: ") +
-                gai_strerror(lookup);
-        return false;
-    }
-
-    int socket_fd = -1;
-    for (addrinfo* address = addresses; address != nullptr;
-         address = address->ai_next) {
-        socket_fd = socket(address->ai_family, address->ai_socktype,
-                           address->ai_protocol);
-        if (socket_fd == -1) {
-            continue;
-        }
-        if (connect(socket_fd, address->ai_addr, address->ai_addrlen) == 0) {
-            break;
-        }
-        close(socket_fd);
-        socket_fd = -1;
-    }
-    freeaddrinfo(addresses);
-    if (socket_fd == -1) {
-        error = "cannot connect to primary";
-        return false;
-    }
-
-#if defined(SO_NOSIGPIPE) && !defined(MSG_NOSIGNAL)
-    int no_sigpipe = 1;
-    if (setsockopt(socket_fd, SOL_SOCKET, SO_NOSIGPIPE,
-                   &no_sigpipe, sizeof(no_sigpipe)) == -1) {
-        error = "cannot configure primary connection";
-        close(socket_fd);
-        return false;
-    }
-#endif
-
-    std::string greeting;
-    auto upstream = std::make_shared<ClientConnection>(socket_fd);
-    if (!read_line(socket_fd, greeting) ||
-        greeting != "Hello from MiniRedis!\r\n") {
-        error = "invalid primary greeting or handshake failed";
-        upstream->close();
-        return false;
-    }
-
-    if (!password.empty()) {
-        if (!upstream->send(encode_command({"AUTH", password}))) {
-            error = "primary authentication failed";
-            upstream->close();
-            return false;
-        }
-        std::string authentication_response;
-        if (!read_line(socket_fd, authentication_response) ||
-            authentication_response != "+OK\r\n") {
-            error = "primary authentication failed";
-            upstream->close();
-            return false;
-        }
-    }
-
     replica_mode.store(true);
-    if (!upstream->send(encode_command({"REPLICA"}))) {
-        replica_mode.store(false);
-        error = "replication handshake failed";
-        upstream->close();
-        return false;
-    }
-
-    std::string acknowledgement;
-    if (!read_line(socket_fd, acknowledgement) || acknowledgement != "+OK\r\n") {
-        replica_mode.store(false);
-        error = "primary rejected replication handshake";
-        upstream->close();
-        return false;
-    }
-
-    std::vector<KeyValueSnapshotEntry> snapshot;
-    std::string pending;
-    if (!read_snapshot(socket_fd, snapshot, pending, error)) {
-        replica_mode.store(false);
-        upstream->close();
-        return false;
-    }
-    if (!apply_snapshot(snapshot)) {
-        replica_mode.store(false);
-        error = "cannot persist primary snapshot";
-        upstream->close();
-        return false;
-    }
-
-    upstream_connection = upstream;
+    set_connection_state(ConnectionState::Connecting);
     try {
-        replication_thread =
-            std::thread([this, upstream, pending = std::move(pending)]() mutable {
-                receive_replication(upstream, std::move(pending));
-            });
+        replication_thread = std::thread([this] { replication_loop(); });
     } catch (const std::system_error& exception) {
         replica_mode.store(false);
-        upstream_connection.reset();
+        set_connection_state(ConnectionState::Disconnected);
         error = std::string("cannot start replication thread: ") +
                 exception.what();
-        upstream->close();
+        return false;
+    }
+
+    std::unique_lock<std::mutex> state_lock(state_mutex);
+    state_condition.wait(state_lock, [this] {
+        return initial_attempt_complete || stopping.load();
+    });
+    if (stopping.load()) {
+        error = "replication is stopping";
+        return false;
+    }
+    if (!initial_attempt_succeeded) {
+        error = initial_attempt_error;
         return false;
     }
     return true;
+}
+
+void Replication::stop() {
+    stopping.store(true);
+    state_condition.notify_all();
+
+    std::shared_ptr<ClientConnection> upstream;
+    {
+        std::lock_guard<std::mutex> lock(upstream_mutex);
+        upstream = upstream_connection;
+    }
+    if (upstream) {
+        upstream->shutdown();
+    }
+
+    {
+        std::lock_guard<std::mutex> setup_lock(replica_setup_mutex);
+        if (replication_thread.joinable()) {
+            replication_thread.join();
+        }
+    }
+
+    replica_mode.store(false);
+    set_connection_state(ConnectionState::Disconnected);
+    if (upstream) {
+        upstream->close();
+    }
+    {
+        std::lock_guard<std::mutex> lock(upstream_mutex);
+        upstream_connection.reset();
+    }
 }
 
 bool Replication::is_replica() const {
     return replica_mode.load();
 }
 
+std::string Replication::connection_state() const {
+    switch (current_connection_state.load()) {
+        case ConnectionState::Connecting:
+            return "connecting";
+        case ConnectionState::Synchronizing:
+            return "synchronizing";
+        case ConnectionState::Connected:
+            return "connected";
+        case ConnectionState::Reconnecting:
+            return "reconnecting";
+        case ConnectionState::Disconnected:
+            return "disconnected";
+    }
+    return "disconnected";
+}
+
 std::size_t Replication::connected_replica_count() const {
     std::lock_guard<std::mutex> lock(mutex);
     return replicas.size();
+}
+
+bool Replication::set_upstream_connection(
+    const std::shared_ptr<ClientConnection>& connection) {
+    std::lock_guard<std::mutex> lock(upstream_mutex);
+    if (stopping.load() || upstream_connection) {
+        return false;
+    }
+    upstream_connection = connection;
+    return true;
+}
+
+void Replication::clear_upstream_connection(
+    const std::shared_ptr<ClientConnection>& connection) {
+    std::lock_guard<std::mutex> lock(upstream_mutex);
+    if (upstream_connection == connection) {
+        upstream_connection.reset();
+    }
+}
+
+void Replication::set_connection_state(ConnectionState state) {
+    current_connection_state.store(state);
+    state_condition.notify_all();
+}
+
+void Replication::complete_initial_attempt(bool success,
+                                           const std::string& error) {
+    {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        if (initial_attempt_complete) {
+            return;
+        }
+        initial_attempt_complete = true;
+        initial_attempt_succeeded = success;
+        initial_attempt_error = error;
+    }
+    state_condition.notify_all();
+}
+
+bool Replication::wait_for_retry(std::chrono::milliseconds delay) {
+    std::unique_lock<std::mutex> lock(state_mutex);
+    return state_condition.wait_for(lock, delay,
+                                    [this] { return stopping.load(); });
+}
+
+bool Replication::connect_and_synchronize(
+    const std::string& host, const std::string& port,
+    std::shared_ptr<ClientConnection>& upstream, std::string& pending,
+    std::string& error) {
+    upstream.reset();
+    pending.clear();
+    error.clear();
+    set_connection_state(ConnectionState::Connecting);
+    if (stopping.load()) {
+        error = "replication is stopping";
+        return false;
+    }
+
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* addresses = nullptr;
+    const int lookup =
+        getaddrinfo(host.c_str(), port.c_str(), &hints, &addresses);
+    if (lookup != 0) {
+        error = std::string("cannot resolve primary: ") +
+                gai_strerror(lookup);
+        return false;
+    }
+    const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> address_list(
+        addresses, freeaddrinfo);
+
+    bool connected = false;
+    for (addrinfo* address = address_list.get(); address != nullptr;
+         address = address->ai_next) {
+        const int socket_fd = socket(address->ai_family, address->ai_socktype,
+                                     address->ai_protocol);
+        if (socket_fd == -1) {
+            continue;
+        }
+
+#if defined(SO_NOSIGPIPE) && !defined(MSG_NOSIGNAL)
+        int no_sigpipe = 1;
+        if (setsockopt(socket_fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe,
+                       sizeof(no_sigpipe)) == -1) {
+            close(socket_fd);
+            continue;
+        }
+#endif
+
+        const int original_flags = fcntl(socket_fd, F_GETFL, 0);
+        if (original_flags == -1 ||
+            fcntl(socket_fd, F_SETFL, original_flags | O_NONBLOCK) == -1) {
+            close(socket_fd);
+            continue;
+        }
+
+        auto candidate = std::make_shared<ClientConnection>(socket_fd);
+        if (!set_upstream_connection(candidate)) {
+            candidate->close();
+            error = "replication is stopping";
+            break;
+        }
+        upstream = candidate;
+
+        int result = connect(socket_fd, address->ai_addr, address->ai_addrlen);
+        if (result == -1 &&
+            (errno == EINPROGRESS || errno == EINTR)) {
+            while (!stopping.load()) {
+                pollfd event{};
+                event.fd = socket_fd;
+                event.events = POLLOUT;
+                result = poll(&event, 1, 200);
+                if (result == -1 && errno == EINTR) {
+                    continue;
+                }
+                if (result == 0) {
+                    continue;
+                }
+                if (result == -1) {
+                    break;
+                }
+
+                int socket_error = 0;
+                socklen_t error_length = sizeof(socket_error);
+                if (getsockopt(socket_fd, SOL_SOCKET, SO_ERROR,
+                               &socket_error, &error_length) == -1) {
+                    result = -1;
+                } else if (socket_error == 0) {
+                    result = 0;
+                } else {
+                    errno = socket_error;
+                    result = -1;
+                }
+                break;
+            }
+        }
+
+        if (stopping.load()) {
+            error = "replication is stopping";
+            clear_upstream_connection(candidate);
+            candidate->close();
+            upstream.reset();
+            break;
+        }
+        if (result == 0 &&
+            fcntl(socket_fd, F_SETFL, original_flags) == 0) {
+            connected = true;
+            break;
+        }
+
+        clear_upstream_connection(candidate);
+        candidate->close();
+        upstream.reset();
+    }
+    if (!connected) {
+        if (error.empty()) {
+            error = "cannot connect to primary";
+        }
+        return false;
+    }
+
+    auto fail_connection = [this, &upstream]() {
+        if (upstream) {
+            upstream->close();
+            clear_upstream_connection(upstream);
+            upstream.reset();
+        }
+        return false;
+    };
+
+    try {
+        const int socket_fd = upstream->socket_fd();
+        std::string greeting;
+        if (!read_line(socket_fd, greeting) ||
+            greeting != "Hello from MiniRedis!\r\n") {
+            error = "invalid primary greeting or handshake failed";
+            return fail_connection();
+        }
+
+        if (!password.empty()) {
+            if (!upstream->send(encode_command({"AUTH", password}))) {
+                error = "primary authentication failed";
+                return fail_connection();
+            }
+            std::string authentication_response;
+            if (!read_line(socket_fd, authentication_response) ||
+                authentication_response != "+OK\r\n") {
+                error = "primary authentication failed";
+                return fail_connection();
+            }
+        }
+
+        set_connection_state(ConnectionState::Synchronizing);
+        if (!upstream->send(encode_command({"REPLICA"}))) {
+            error = "replication handshake failed";
+            return fail_connection();
+        }
+
+        std::string acknowledgement;
+        if (!read_line(socket_fd, acknowledgement) ||
+            acknowledgement != "+OK\r\n") {
+            error = "primary rejected replication handshake";
+            return fail_connection();
+        }
+
+        std::vector<KeyValueSnapshotEntry> snapshot;
+        if (!read_snapshot(socket_fd, snapshot, pending, error)) {
+            return fail_connection();
+        }
+        if (stopping.load()) {
+            error = "replication is stopping";
+            return fail_connection();
+        }
+        if (!apply_snapshot(snapshot)) {
+            error = "cannot persist primary snapshot";
+            return fail_connection();
+        }
+        if (stopping.load()) {
+            error = "replication is stopping";
+            return fail_connection();
+        }
+
+        set_connection_state(ConnectionState::Connected);
+        return true;
+    } catch (const std::exception& exception) {
+        error = std::string("primary synchronization failed: ") +
+                exception.what();
+        return fail_connection();
+    }
+}
+
+void Replication::replication_loop() {
+    constexpr std::chrono::milliseconds initial_retry_interval{100};
+    constexpr std::chrono::milliseconds maximum_retry_interval{5000};
+
+    std::string host;
+    std::string port;
+    {
+        std::lock_guard<std::mutex> state_lock(state_mutex);
+        host = primary_host;
+        port = primary_port;
+    }
+
+    std::shared_ptr<ClientConnection> upstream;
+    std::string pending;
+    std::string error;
+    bool initially_synchronized = false;
+
+    try {
+        initially_synchronized = connect_and_synchronize(
+            host, port, upstream, pending, error);
+    } catch (const std::exception& exception) {
+        error = std::string("primary synchronization failed: ") +
+                exception.what();
+    } catch (...) {
+        error = "primary synchronization failed unexpectedly";
+    }
+
+    if (!initially_synchronized) {
+        if (upstream) {
+            upstream->close();
+            clear_upstream_connection(upstream);
+        }
+        replica_mode.store(false);
+        set_connection_state(ConnectionState::Disconnected);
+        complete_initial_attempt(false, error);
+        return;
+    }
+
+    complete_initial_attempt(true, {});
+    while (!stopping.load()) {
+        error.clear();
+        try {
+            receive_replication(upstream, pending, error);
+        } catch (const std::exception& exception) {
+            error = std::string("replication stream failed: ") +
+                    exception.what();
+        } catch (...) {
+            error = "replication stream failed unexpectedly";
+        }
+
+        if (upstream) {
+            upstream->close();
+            clear_upstream_connection(upstream);
+            upstream.reset();
+        }
+        if (stopping.load()) {
+            break;
+        }
+        std::cerr << "Primary connection lost: " << error << std::endl;
+        set_connection_state(ConnectionState::Reconnecting);
+
+        auto retry_interval = initial_retry_interval;
+        bool reconnected = false;
+        while (!stopping.load()) {
+            if (wait_for_retry(retry_interval)) {
+                break;
+            }
+
+            error.clear();
+            try {
+                reconnected = connect_and_synchronize(
+                    host, port, upstream, pending, error);
+            } catch (const std::exception& exception) {
+                error = std::string("primary synchronization failed: ") +
+                        exception.what();
+            } catch (...) {
+                error = "primary synchronization failed unexpectedly";
+            }
+            if (reconnected) {
+                break;
+            }
+            if (upstream) {
+                upstream->close();
+                clear_upstream_connection(upstream);
+                upstream.reset();
+            }
+            if (stopping.load()) {
+                break;
+            }
+            set_connection_state(ConnectionState::Reconnecting);
+            std::cerr << "Primary reconnection failed: " << error
+                      << std::endl;
+            retry_interval =
+                std::min(retry_interval * 2, maximum_retry_interval);
+        }
+        if (!reconnected) {
+            break;
+        }
+    }
+
+    if (upstream) {
+        upstream->close();
+        clear_upstream_connection(upstream);
+    }
+    if (stopping.load()) {
+        replica_mode.store(false);
+        set_connection_state(ConnectionState::Disconnected);
+    }
+}
+
+void Replication::receive_replication(
+    const std::shared_ptr<ClientConnection>& upstream, std::string& pending,
+    std::string& error) {
+    char buffer[1024];
+    while (!stopping.load()) {
+        while (!pending.empty() && !stopping.load()) {
+            std::vector<std::string> arguments;
+            std::size_t consumed = 0;
+            const RespParseResult result =
+                parse_resp_command(pending, arguments, consumed);
+            if (result == RespParseResult::Incomplete) {
+                break;
+            }
+            if (result == RespParseResult::Invalid || consumed == 0 ||
+                !apply_replicated(arguments)) {
+                error = "invalid command received from primary";
+                return;
+            }
+            pending.erase(0, consumed);
+        }
+
+        const ssize_t received =
+            recv(upstream->socket_fd(), buffer, sizeof(buffer), 0);
+        if (received == -1 && errno == EINTR) {
+            continue;
+        }
+        if (received <= 0) {
+            error = received == 0
+                ? "primary disconnected"
+                : "failed to read primary replication stream";
+            return;
+        }
+        pending.append(buffer, static_cast<std::size_t>(received));
+    }
+    error = "replication is stopping";
 }
 
 bool Replication::apply_replicated(
@@ -457,50 +794,4 @@ bool Replication::apply_snapshot(
     }
     storage->replace(entries);
     return true;
-}
-
-void Replication::receive_replication(
-    const std::shared_ptr<ClientConnection>& upstream, std::string pending) {
-    char buffer[1024];
-    while (true) {
-        bool invalid = false;
-        while (!pending.empty()) {
-            std::vector<std::string> arguments;
-            std::size_t consumed = 0;
-            const RespParseResult result =
-                parse_resp_command(pending, arguments, consumed);
-            if (result == RespParseResult::Incomplete) {
-                break;
-            }
-            if (result == RespParseResult::Invalid || consumed == 0 ||
-                !apply_replicated(arguments)) {
-                std::cerr << "Invalid command received from primary"
-                          << std::endl;
-                invalid = true;
-                break;
-            }
-            pending.erase(0, consumed);
-        }
-        if (invalid) {
-            break;
-        }
-
-        const ssize_t received =
-            recv(upstream->socket_fd(), buffer, sizeof(buffer), 0);
-        if (received == -1 && errno == EINTR) {
-            continue;
-        }
-        if (received <= 0) {
-            if (received == -1) {
-                perror("replication recv");
-            } else {
-                std::cerr << "Primary disconnected" << std::endl;
-            }
-            break;
-        }
-        pending.append(buffer, static_cast<std::size_t>(received));
-    }
-
-    replica_mode.store(false);
-    upstream->close();
 }

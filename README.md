@@ -51,7 +51,10 @@ operational guarantees.
   writes so mutations during synchronization are not lost. The replica
   replaces its persisted dataset with the snapshot and persists subsequent
   replicated mutations, including background expiration deletions. It rejects
-  local writes while connected.
+  local writes while configured as a replica. If the primary disconnects, it
+  retries with exponential backoff (100 ms initial, capped at 5 seconds),
+  re-authenticates when configured, and installs a fresh snapshot after
+  reconnecting.
 - **CLI and benchmark:** `miniredis-cli` is an interactive local client;
   `miniredis-benchmark` measures SET/GET throughput and average request
   latency.
@@ -213,10 +216,15 @@ string for each missing or expired key.
 - `expired_keys`: cumulative keys removed after reaching their expiry since
   process startup, whether discovered by lazy access, background cleanup, AOF
   replay, or snapshot cleanup.
-- `role`: `primary` or `replica` according to the server's current replication
-  mode. A replica that loses its primary returns to `primary` mode.
+- `role`: `primary` or `replica` according to the configured replication
+  mode. A replica remains a replica, and stays read-only, while reconnecting.
 - `replication_link_status`: `connected` when a replica has an active upstream
   or a primary has at least one registered replica; otherwise `disconnected`.
+- `replication_connection_state`: replica upstream state: `disconnected`,
+  `connecting`, `synchronizing`, `connected`, or `reconnecting`. On a primary,
+  this is `connected` when at least one downstream replica is registered and
+  `disconnected` otherwise. A reconnecting replica does not report a healthy
+  link while its dataset may be stale.
 - `connected_replicas`: registered downstream replica connections (zero on a
   replica).
 - `aof_size_bytes`: current append-only file size; zero if the file does not
@@ -332,6 +340,14 @@ the complete end marker; failed transfers leave its previous dataset intact.
 After synchronization, streamed mutations are persisted and applied as they
 arrive. This is MiniRedis's own handshake carried in RESP frames, not Redis's
 replication protocol. A large snapshot can temporarily block primary writes.
+`REPLICAOF` returns success only after the initial snapshot has been fully
+received and persisted; initial connection, authentication, and snapshot
+failures return an error.
+After an established upstream disconnects, the replica stays read-only and
+retries with exponential backoff from 100 ms up to a 5-second maximum. Each
+successful reconnect performs the same full dataset synchronization; a failed
+snapshot remains visible as `reconnecting` in `INFO`, and the previous dataset
+is retained until a complete snapshot can be persisted and installed.
 
 ## CLI and benchmark
 
@@ -405,7 +421,8 @@ mutation application. A separate TCP integration suite starts temporary
 server processes to test networking, Pub/Sub, error handling, and
 primary–replica snapshots and streaming, including large and empty snapshots,
 expirations, synchronization-time writes, snapshot persistence failures,
-simultaneous clients, bounded-queue saturation, and graceful shutdown:
+primary shutdown/restart recovery with and without authentication, simultaneous
+clients, bounded-queue saturation, and graceful shutdown:
 
 ```sh
 make test
@@ -491,9 +508,11 @@ interfaces inside the container; do not expose it to untrusted networks.
   implement general quoting or escaping.
 - An idle client occupies one worker. The queue is bounded, so excess
   connections are rejected when it is full. There is no event-driven I/O.
-- Replication does not automatically reconnect after a primary disconnect,
-  resume from an offset, or recover mutations missed while disconnected.
-  There is no failover or leader election.
+- Replication retries after an upstream disconnect and resynchronizes with a
+  full snapshot; it does not resume from an offset. While disconnected, the
+  replica remains read-only and retains its last complete dataset, which may
+  be stale until synchronization succeeds. There is no failover or leader
+  election.
 - AOF rewrite uses a temporary file and atomic rename where supported, but
   does not `fsync` the file or containing directory. Persistence should not
   be treated as power-loss-safe.

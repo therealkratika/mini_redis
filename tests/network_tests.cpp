@@ -332,6 +332,18 @@ bool wait_for_aof_del(const std::filesystem::path& path,
     return false;
 }
 
+bool append_aof_command(const std::filesystem::path& path,
+                        const std::vector<std::string>& arguments) {
+    std::ofstream output(path, std::ios::binary | std::ios::app);
+    if (!output) {
+        return false;
+    }
+    const std::string record = encode(arguments);
+    output.write(record.data(), static_cast<std::streamsize>(record.size()));
+    output.flush();
+    return output.good();
+}
+
 void test_background_expiration(ChildServer& server, int port,
                                 const std::filesystem::path& directory) {
     const std::string key = "background-expiration-no-access";
@@ -719,6 +731,11 @@ void test_replication(int primary_port, int replica_port,
     synchronizer.join();
     check(sync_response == "+OK\r\n",
           "configure replica with REPLICAOF and complete snapshot");
+    check(command(replica_admin,
+                  {"REPLICAOF", "127.0.0.1",
+                   std::to_string(primary_port)}) ==
+              "-ERR already configured to follow a primary\r\n",
+          "replica does not create duplicate replication threads");
 
     check(command(primary, {"SET", "replica-key", "replicated"}) == "+OK\r\n",
           "primary SET");
@@ -764,10 +781,12 @@ void test_replication(int primary_port, int replica_port,
               info_value(primary_info, "replication_link_status") ==
                   "connected" &&
               std::stoull(
-                  info_value(primary_info, "connected_replicas")) >= 1,
+                  info_value(primary_info, "connected_replicas")) == 1,
           "primary INFO reports connected replica links");
     check(info_value(replica_info, "role") == "replica" &&
               info_value(replica_info, "replication_link_status") ==
+                  "connected" &&
+              info_value(replica_info, "replication_connection_state") ==
                   "connected",
           "replica INFO reports its active upstream connection");
     bool string_commands_replicated = false;
@@ -843,29 +862,173 @@ void test_replication(int primary_port, int replica_port,
     close(replica_admin);
 }
 
-void test_primary_disconnect(ChildServer& primary, int replica_port) {
+void test_primary_disconnect(
+    ChildServer& primary, int primary_port, ChildServer& replica_server,
+    int replica_port,
+    const std::filesystem::path& primary_directory,
+    const std::filesystem::path& replica_directory) {
     check(primary.stop(), "primary shuts down gracefully");
-    const int replica = connect_client(replica_port);
-    check(replica != -1, "connect to replica after primary disconnect");
+    const int replica_client = connect_client(replica_port);
+    check(replica_client != -1,
+          "connect to replica after primary disconnect");
 
-    bool writable = false;
+    bool reconnecting = false;
     for (int attempt = 0; attempt < 100; ++attempt) {
-        const std::string response =
-            command(replica, {"SET", "after-disconnect", "local"});
-        if (response == "+OK\r\n") {
-            writable = true;
-            break;
-        }
-        if (response !=
-            "-READONLY replica accepts writes only from its primary\r\n") {
+        const std::string info = command(replica_client, {"INFO"});
+        if (info_value(info, "role") == "replica" &&
+            info_value(info, "replication_connection_state") ==
+                "reconnecting") {
+            reconnecting = true;
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    check(writable, "replica leaves read-only state after primary disconnect");
-    check(command(replica, {"GET", "after-disconnect"}) ==
-              "$5\r\nlocal\r\n",
-          "replica remains available after primary disconnect");
+    check(reconnecting,
+          "replica reports reconnecting after its primary disconnects");
+    check(command(replica_client, {"SET", "after-disconnect", "local"}) ==
+              "-READONLY replica accepts writes only from its primary\r\n",
+          "replica remains read-only while its primary is unavailable");
+
+    const auto snapshot_blocker =
+        replica_directory / ("appendonly.aof.tmp." +
+                             std::to_string(replica_server.pid));
+    check(std::filesystem::create_directory(snapshot_blocker),
+          "block replica snapshot persistence during reconnect");
+    check(append_aof_command(primary_directory / "appendonly.aof",
+                             {"SET", "recovered-after-restart",
+                              "fresh-snapshot"}),
+          "add data to the stopped primary AOF before restart");
+    primary = start_server(primary_port, primary_directory);
+    check(primary.pid > 0, "restart primary from its persisted dataset");
+
+    const int primary_reader = connect_client(primary_port);
+    check(primary_reader != -1, "connect to restarted primary");
+
+    bool saw_sync_attempt = false;
+    bool sync_failure_reported = false;
+    for (int attempt = 0; attempt < 5000; ++attempt) {
+        const std::string info = command(replica_client, {"INFO"});
+        const std::string state =
+            info_value(info, "replication_connection_state");
+        if (state == "synchronizing") {
+            saw_sync_attempt = true;
+        } else if (saw_sync_attempt && state == "reconnecting") {
+            sync_failure_reported = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const std::string failed_sync_info =
+        command(replica_client, {"INFO"});
+    check(sync_failure_reported &&
+              info_value(failed_sync_info,
+                         "replication_connection_state") ==
+                  "reconnecting" &&
+              info_value(failed_sync_info, "replication_link_status") ==
+                  "disconnected",
+          "failed reconnect snapshot remains visibly disconnected");
+    check(command(replica_client, {"GET", "existing-key"}) ==
+                  "$12\r\nfrom-primary\r\n" &&
+              command(replica_client,
+                      {"GET", "recovered-after-restart"}) ==
+                  "$-1\r\n",
+          "failed reconnect snapshot preserves the last complete dataset");
+    std::filesystem::remove(snapshot_blocker);
+
+    bool recovered = false;
+    for (int attempt = 0; attempt < 500; ++attempt) {
+        const std::string replica_info = command(replica_client, {"INFO"});
+        const std::string value =
+            command(replica_client, {"GET", "recovered-after-restart"});
+        if (info_value(replica_info, "role") == "replica" &&
+            info_value(replica_info, "replication_link_status") ==
+                "connected" &&
+            info_value(replica_info, "replication_connection_state") ==
+                "connected" &&
+            value == "$14\r\nfresh-snapshot\r\n") {
+            recovered = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    check(command(primary_reader, {"GET", "recovered-after-restart"}) ==
+              "$14\r\nfresh-snapshot\r\n",
+          "restarted primary replays its persisted dataset");
+    check(recovered,
+          "replica reconnects and installs a fresh primary snapshot");
+    check(info_value(command(primary_reader, {"INFO"}),
+                     "connected_replicas") == "1",
+          "reconnected replica is registered only once");
+    check(command(primary_reader, {"SET", "after-reconnect-stream",
+                                   "streamed"}) == "+OK\r\n",
+          "restarted primary accepts post-reconnect mutations");
+    bool streamed = false;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        if (command(replica_client, {"GET", "after-reconnect-stream"}) ==
+            "$8\r\nstreamed\r\n") {
+            streamed = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    check(streamed,
+          "replica resumes mutation streaming after fresh synchronization");
+    close(primary_reader);
+    close(replica_client);
+}
+
+void test_authenticated_primary_reconnect(
+    ChildServer& primary, int primary_port, int replica_port,
+    const std::filesystem::path& primary_directory) {
+    const int replica = connect_client(replica_port);
+    check(replica != -1, "connect to authenticated replica for reconnect test");
+    check(command(replica, {"AUTH", test_password}) == "+OK\r\n",
+          "authenticate client before authenticated reconnect test");
+
+    check(primary.stop(), "authenticated primary shuts down gracefully");
+    bool reconnecting = false;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        const std::string info = command(replica, {"INFO"});
+        if (info_value(info, "replication_connection_state") ==
+            "reconnecting") {
+            reconnecting = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    check(reconnecting,
+          "authenticated replica reports reconnecting after primary shutdown");
+    check(append_aof_command(primary_directory / "appendonly.aof",
+                             {"SET", "auth-reconnected-key",
+                              "authenticated-snapshot"}),
+          "add data to authenticated primary AOF before restart");
+
+    check(setenv("MINIREDIS_PASSWORD", test_password.c_str(), 1) == 0,
+          "restore password for authenticated primary restart");
+    primary = start_server(primary_port, primary_directory);
+    unsetenv("MINIREDIS_PASSWORD");
+    check(primary.pid > 0, "restart password-protected primary");
+
+    const int primary_reader = connect_client(primary_port);
+    check(primary_reader != -1, "connect to restarted authenticated primary");
+    check(command(primary_reader, {"AUTH", test_password}) == "+OK\r\n",
+          "authenticate to restarted primary");
+    bool recovered = false;
+    for (int attempt = 0; attempt < 500; ++attempt) {
+        const std::string info = command(replica, {"INFO"});
+        const std::string value =
+            command(replica, {"GET", "auth-reconnected-key"});
+        if (info_value(info, "replication_connection_state") ==
+                "connected" &&
+            value == "$22\r\nauthenticated-snapshot\r\n") {
+            recovered = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    check(recovered,
+          "replica re-authenticates and synchronizes after primary restart");
+    close(primary_reader);
     close(replica);
 }
 
@@ -873,6 +1036,9 @@ void test_empty_snapshot(int empty_primary_port, int replica_port) {
     const int replica_admin = connect_client(replica_port);
     check(replica_admin != -1,
           "connect replica before empty snapshot synchronization");
+    check(command(replica_admin, {"SET", "empty-snapshot-stale", "value"}) ==
+              "+OK\r\n",
+          "seed replica data before empty snapshot");
     check(command(replica_admin,
                   {"REPLICAOF", "127.0.0.1",
                    std::to_string(empty_primary_port)}) == "+OK\r\n",
@@ -881,10 +1047,8 @@ void test_empty_snapshot(int empty_primary_port, int replica_port) {
 
     const int reader = connect_client(replica_port);
     check(reader != -1, "connect replica after empty snapshot");
-    check(command(reader, {"GET", "existing-key"}) == "$-1\r\n",
-          "empty snapshot clears keys from previous primary");
-    check(command(reader, {"GET", "after-disconnect"}) == "$-1\r\n",
-          "empty snapshot clears local writes");
+    check(command(reader, {"GET", "empty-snapshot-stale"}) == "$-1\r\n",
+          "empty snapshot clears stale replica data");
     check(command(reader, {"SET", "empty-sync-write", "no"}) ==
               "-READONLY replica accepts writes only from its primary\r\n",
           "replica follows empty primary after synchronization");
@@ -935,9 +1099,20 @@ int main() {
            auth_replica_port == auth_primary_port) {
         auth_replica_port = free_port();
     }
+    int empty_replica_port = free_port();
+    while (empty_replica_port == primary_port ||
+           empty_replica_port == replica_port ||
+           empty_replica_port == empty_primary_port ||
+           empty_replica_port == queue_test_port ||
+           empty_replica_port == expiration_test_port ||
+           empty_replica_port == auth_primary_port ||
+           empty_replica_port == auth_replica_port) {
+        empty_replica_port = free_port();
+    }
     check(primary_port > 0 && replica_port > 0 && empty_primary_port > 0 &&
               queue_test_port > 0 && expiration_test_port > 0 &&
-              auth_primary_port > 0 && auth_replica_port > 0,
+              auth_primary_port > 0 && auth_replica_port > 0 &&
+              empty_replica_port > 0,
           "allocate test ports");
 
     const auto root = std::filesystem::path("/tmp") /
@@ -949,6 +1124,7 @@ int main() {
     const auto expiration_test_directory = root / "expiration-test";
     const auto auth_primary_directory = root / "auth-primary";
     const auto auth_replica_directory = root / "auth-replica";
+    const auto empty_replica_directory = root / "empty-replica";
     std::filesystem::create_directories(primary_directory);
     std::filesystem::create_directories(replica_directory);
     std::filesystem::create_directories(empty_primary_directory);
@@ -956,6 +1132,7 @@ int main() {
     std::filesystem::create_directories(expiration_test_directory);
     std::filesystem::create_directories(auth_primary_directory);
     std::filesystem::create_directories(auth_replica_directory);
+    std::filesystem::create_directories(empty_replica_directory);
 
     {
         ChildServer primary = start_server(primary_port, primary_directory);
@@ -965,6 +1142,9 @@ int main() {
         ChildServer empty_primary =
             start_server(empty_primary_port, empty_primary_directory);
         check(empty_primary.pid > 0, "start empty primary server process");
+        ChildServer empty_replica =
+            start_server(empty_replica_port, empty_replica_directory);
+        check(empty_replica.pid > 0, "start empty-snapshot replica process");
         ChildServer queue_test =
             start_server(queue_test_port, queue_test_directory, 1, 1);
         check(queue_test.pid > 0, "start bounded-queue test server");
@@ -978,9 +1158,10 @@ int main() {
         test_pub_sub(primary_port);
         test_replication(primary_port, replica_port, primary_directory,
                          replica_directory);
+        test_primary_disconnect(primary, primary_port, replica, replica_port,
+                                primary_directory, replica_directory);
         test_persistence_error(primary_port, primary_directory);
-        test_primary_disconnect(primary, replica_port);
-        test_empty_snapshot(empty_primary_port, replica_port);
+        test_empty_snapshot(empty_primary_port, empty_replica_port);
         test_queue_saturation(queue_test, queue_test_port);
         check(setenv("MINIREDIS_PASSWORD", test_password.c_str(), 1) == 0,
               "configure test password for child servers");
@@ -992,6 +1173,9 @@ int main() {
         check(auth_replica.pid > 0, "start password-protected replica");
         unsetenv("MINIREDIS_PASSWORD");
         test_authentication(auth_primary_port, auth_replica_port);
+        test_authenticated_primary_reconnect(
+            auth_primary, auth_primary_port, auth_replica_port,
+            auth_primary_directory);
     }
 
     std::filesystem::remove_all(root);

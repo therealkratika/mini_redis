@@ -151,6 +151,7 @@ void test_info_metrics() {
         "# Replication\r\n"
         "role:primary\r\n"
         "replication_link_status:disconnected\r\n"
+        "replication_connection_state:disconnected\r\n"
         "connected_replicas:0\r\n"
         "# Persistence\r\n"
         "aof_size_bytes:" + std::to_string(*aof_size) + "\r\n"

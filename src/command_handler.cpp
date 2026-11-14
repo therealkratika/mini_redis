@@ -380,7 +380,11 @@ std::string CommandHandler::info() const {
     const KeyValueStoreStats storage_stats = storage.statistics();
     const bool is_replica = replication.is_replica();
     const std::size_t replicas = replication.connected_replica_count();
-    const bool replication_connected = is_replica || replicas > 0;
+    const std::string replication_state = is_replica
+        ? replication.connection_state()
+        : (replicas > 0 ? "connected" : "disconnected");
+    const bool replication_connected =
+        replication_state == "connected";
     const auto uptime = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::steady_clock::now() - runtime_stats->started_at).count();
 
@@ -401,6 +405,7 @@ std::string CommandHandler::info() const {
         "\r\n";
     body += std::string("replication_link_status:") +
         (replication_connected ? "connected" : "disconnected") + "\r\n";
+    body += "replication_connection_state:" + replication_state + "\r\n";
     body += "connected_replicas:" + std::to_string(replicas) + "\r\n";
     body += "# Persistence\r\n";
     body += "aof_size_bytes:" + std::to_string(*aof_size) + "\r\n";
